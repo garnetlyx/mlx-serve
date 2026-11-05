@@ -906,6 +906,7 @@ pub fn handleChatCompletions(
         .logit_bias = logit_bias,
         .seed = seed,
         .suppress_cjk = suppress_cjk,
+        .ignore_eos = @import("sampling.zig").requestIgnoresEos(root),
     };
 
     // Build grammar-constrained sampling state if a JSON schema was supplied.
