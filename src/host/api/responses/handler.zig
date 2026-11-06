@@ -920,6 +920,8 @@ fn handleResponsesInner(
         const sch = http_server.launch().global_scheduler.?;
         const kv_attn = resolveKvAttnFlags(config, kv_attn_explicit, prompt_ids.len, kv_quant_override);
         running = try mlx_engine.Running.submit(sch, .{
+            .peer_closed = Conn.peerClosedProbe,
+            .peer_closed_ctx = @ptrCast(stream),
             .model = lm,
             .prompt_ids = prompt_ids,
             .full_prompt = prompt_ids,
