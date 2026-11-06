@@ -549,6 +549,8 @@ fn handleStreamingCompletion(
     const sch = http_server.launch().global_scheduler.?;
     const kv_attn = resolveKvAttnFlags(lm.config.?, null, prompt_ids.len, null);
     running = try mlx_engine.Running.submit(sch, .{
+    .peer_closed = Conn.peerClosedProbe,
+    .peer_closed_ctx = @ptrCast(stream),
         .model = lm,
         .prompt_ids = prompt_ids,
         .full_prompt = prompt_ids,
