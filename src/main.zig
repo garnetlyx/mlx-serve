@@ -1028,6 +1028,7 @@ pub fn main(init: std.process.Init) !void {
             timeout = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--no-vision")) {
             no_vision = true;
+            server_mod.llama_settings.vision = false;
             // Module global so on-demand /v1/load-model cold loads honor the
             // flag too (they used to hardcode vision from config.has_vision).
             engine_flags.no_vision = true;
@@ -1751,7 +1752,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
         // Offline mode only runs with --prompt.
-        try runGgufOffline(io, allocator, model_dir, chosen, prompt.?, max_tokens, temperature);
+        try runGgufOffline(io, allocator, model_dir, chosen, prompt.?, max_tokens, temperature, !no_vision);
         return;
     }
 
@@ -2435,6 +2436,7 @@ fn runGgufOffline(
     prompt: []const u8,
     max_tokens: u32,
     temp: f32,
+    vision: bool,
 ) !void {
     const gguf_path = resolveGgufFile(io, allocator, model_dir) catch |err| {
         logResolveGgufError(model_dir, err);
@@ -2444,7 +2446,7 @@ fn runGgufOffline(
     const kind = engines_served.fromGguf(engine);
     log.info("[{s}] model: {s}\n", .{ @tagName(kind), gguf_path });
 
-    const settings = try std.json.Stringify.valueAlloc(allocator, llama_load.Settings{ .seqs = 1, .mtp_drafts = 0 }, .{});
+    const settings = try std.json.Stringify.valueAlloc(allocator, llama_load.Settings{ .seqs = 1, .mtp_drafts = 0, .vision = vision }, .{});
     defer allocator.free(settings);
     var progress: @import("host/registry/load_progress.zig").Progress = .{};
     var gauges: engines_served.Gauges = .{};

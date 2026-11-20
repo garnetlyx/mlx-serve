@@ -63,6 +63,7 @@ pub fn submit(slot: *Slot, s: *Served) !void {
     if (sp.constraint != null and !ask_grammar) log.info("[{s}] response_format ignored: the engine has no grammar sampler\n", .{@tagName(s.kind)});
     const r: abi.Request = .{
         .prompt = abi.span(u32, slot.full_prompt),
+        .media = abi.span(abi.Media, slot.engine_media),
         .max_tokens = slot.max_tokens,
         .sampling = .{
             .temperature = sp.temperature,
@@ -82,6 +83,7 @@ pub fn submit(slot: *Slot, s: *Served) !void {
         .think = if (sp.think_bound != null) &think else null,
         .tool_gate = if (sp.tool_force != null) &tool_gate else null,
         .prompt_logprobs = slot.prompt_logprobs,
+        .no_drafts = !slot.enable_mtp,
     };
     _ = slot.in_pass.fetchAdd(1, .acq_rel);
     _ = s.gauges.prefilling.fetchAdd(1, .monotonic);
@@ -110,7 +112,7 @@ fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Actio
     switch (ev.kind) {
         .prefilled => {
             _ = s.gauges.prefilling.fetchSub(1, .monotonic);
-            slot.prompt_tokens = @intCast(slot.full_prompt.len);
+            slot.prompt_tokens = if (ev.prompt_tokens != 0) ev.prompt_tokens else @intCast(slot.full_prompt.len);
             slot.cached_tokens = ev.cached;
             slot.first_token_ns = @intCast(slot.request_start_ts.untilNow(slot.io, .boot).nanoseconds);
             slot.state = .decoding;
@@ -229,8 +231,6 @@ test "submit: the engine's events land in the slot from its thread — prefilled
     s.handle = fake.own_thread.open(&o, &s.info, &v) orelse return error.Open;
     defer fake.own_thread.close(s.handle);
 
-    // A GGUF engine owns its vocabulary, so its stop set joins every request: declared here, on the opened fake.
-    s.info.caps.owns_tokenizer = true;
     var lm: LoadedModel = undefined;
     lm.engine = &s;
     lm.transformer = null;
@@ -240,11 +240,13 @@ test "submit: the engine's events land in the slot from its thread — prefilled
     const cases = [_]struct {
         engine_eos: []const u32,
         request_eos: []const u32,
+        owns_tokenizer: bool = true,
         ignore_eos: bool = false,
         expected: []const u32,
         reason: []const u8,
     }{
         .{ .engine_eos = &.{0}, .request_eos = &.{}, .expected = &.{ 5, 6, 7, 1000, 1001 }, .reason = "length" },
+        .{ .engine_eos = &.{1000}, .request_eos = &.{}, .owns_tokenizer = false, .expected = &.{ 5, 6, 7, 1000, 1001 }, .reason = "length" },
         .{ .engine_eos = engine_eos, .request_eos = &.{}, .expected = &.{ 5, 6, 7 }, .reason = "stop" },
         .{ .engine_eos = engine_eos, .request_eos = &.{ 20, 21, 22, 23, 24, 25, 26, 27 }, .expected = &.{ 5, 6, 7 }, .reason = "stop" },
         .{ .engine_eos = engine_eos, .request_eos = &.{6}, .expected = &.{5}, .reason = "stop" },
@@ -254,6 +256,7 @@ test "submit: the engine's events land in the slot from its thread — prefilled
     var generated: u64 = 0;
     for (cases, 0..) |case, i| {
         s.info.eos = abi.span(u32, case.engine_eos);
+        s.info.caps.owns_tokenizer = case.owns_tokenizer;
         const slot = try Slot.init(testing.allocator, testing.io, &cfg, .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0, .ignore_eos = case.ignore_eos }, .eos_token_ids = case.request_eos, .max_tokens = 5 }, .dense);
         defer slot.deinit();
         try submit(slot, &s);
