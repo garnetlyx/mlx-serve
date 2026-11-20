@@ -100,6 +100,13 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
         .message = gpu_context_lost_message,
     };
     return switch (err) {
+        error.MediaPlaceholderMismatch => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "the rendered image placeholders do not match the attached images",
+        },
         // The MLX working-set latch (#353): a memory 503.
         error.GenerationOutOfMemory, error.OutOfMemory => .{
             .status_line = "503 Service Unavailable",

@@ -20,6 +20,7 @@ const cache_rdma = @import("cache_rdma.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const KvAttnMode = @import("request_options.zig").KvAttnMode;
+const mtpCapable = @import("request_options.zig").mtpCapable;
 const defaultEnableMtp = @import("request_options.zig").defaultEnableMtp;
 const dsv4DraftStages = @import("request_options.zig").dsv4DraftStages;
 const configuredKvQuantFor = @import("../http/server.zig").configuredKvQuantFor;

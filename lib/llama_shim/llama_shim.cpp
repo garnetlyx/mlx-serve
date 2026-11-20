@@ -513,7 +513,7 @@ extern "C" int32_t mlx_llama_seq_sync_images(mlx_llama_ctx *c, int32_t seq,
                                               const int32_t *prompt, int32_t n_prompt,
                                               const mlx_llama_image *images, int32_t n_images,
                                               const int32_t *marker, int32_t n_marker,
-                                              uint32_t max_tokens,
+                                              uint32_t *max_tokens,
                                               uint32_t *out_expanded,
                                               bool (*cancelled)(void *), void *cancel_ud,
                                               char *err, size_t errlen) {
@@ -652,11 +652,11 @@ extern "C" int32_t mlx_llama_seq_sync_images(mlx_llama_ctx *c, int32_t seq,
     // before the image expansion (and a client may over-ask); the prompt itself fits,
     // so the answer is a shorter budget, never a failed request. Generation stops at
     // the clamp exactly as an explicit max_tokens would.
-    if (expanded + (int64_t)max_tokens > n_ctx_seq) {
+    if (expanded + (int64_t)*max_tokens > n_ctx_seq) {
         const uint32_t clamped = (uint32_t)(n_ctx_seq - expanded);
         fprintf(stderr, "[llama] media budget clamped: max_tokens %u -> %u (prompt %lld, ctx %lld)\n",
-                max_tokens, clamped, (long long)expanded, (long long)n_ctx_seq);
-        max_tokens = clamped;
+                *max_tokens, clamped, (long long)expanded, (long long)n_ctx_seq);
+        *max_tokens = clamped;
     }
 
     // Cold prefill: the sequence starts empty, so no KV of an earlier request

@@ -52,6 +52,7 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
         cc.allocator.free(cc.chat_template);
         cc.chat_template = dup;
     }
+    params.chat_config.image_placeholder = s.imagePlaceholder();
     install(sch, params, s, "");
     // A GGUF load takes the scheduler's current model, as the inference thread once decoded it.
     sch.current_model = params.entry;
