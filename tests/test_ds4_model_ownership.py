@@ -63,10 +63,20 @@ def main():
             assert error.code == 503, result
             assert result.get('error', {}).get('type') == 'model_busy', result
             records.append({'busy_status': error.code, 'response': result})
+    # The refusal must leave the registry lock free: both reads below take it, and a leaked lock
+    # shows as a hang, not as an error.
+    rows = {row['id']: row for row in call('/v1/models')['data']}
+    assert rows[args.second_model]['loaded'], rows[args.second_model]
+    assert not rows[args.first_model]['loaded'], rows[args.first_model]
+    body = {'model': args.second_model, 'max_tokens': 8, 'temperature': 0,
+            'messages': [{'role': 'user', 'content': 'Say hi.'}]}
+    done = call('/v1/chat/completions', body)
+    assert done['choices'][0]['message']['content'], done
+    records.append({'after_refusal_completion': done['id']})
     assert call('/health')['status'] == 'ok'
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(records, indent=2))
-    print('PASS busy owner returns 503 model_busy; server remains healthy', flush=True)
+    print('PASS busy owner returns 503 model_busy; the registry stays reachable and the server serves', flush=True)
 
 
 if __name__ == '__main__':

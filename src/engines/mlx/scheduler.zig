@@ -956,7 +956,12 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // One ds4 engine per process: an idle resident ds4 model goes first, a busy one refuses this load.
         const incoming_ds4 = if (owned.gguf) |g| g.engine == .ds4 else false;
         entry.ds4_route = incoming_ds4;
-        const ds4_victim = try self.registry.ds4EngineVictimLocked(entry.id, incoming_ds4);
+        // The refusal leaves with the mutex released: the caller holds `registry.mutex` here, and a `try`
+        // would carry the lock out of the function with the 503.
+        const ds4_victim = self.registry.ds4EngineVictimLocked(entry.id, incoming_ds4) catch |err| {
+            self.registry.mutex.unlock(self.io);
+            return err;
+        };
 
         // Claim the slot.
         std.debug.assert(self.registry.tryBeginLoadLocked(entry));
