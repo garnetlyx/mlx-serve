@@ -479,3 +479,33 @@ test "llama adapter: the real bridge clamps the decode budget after image expans
     try testing.expectEqual(expanded, try seq.syncImages(prompt.items, &images, marker, &cancel, &budget));
     try testing.expectEqual(@as(u32, 4096), expanded + budget);
 }
+
+test "llama adapter: the contract holds on a real GGUF drafting with an MTP head" {
+    // The draft round feeds the trunk's NextN hidden as the batch's STATE embedding; llama.cpp asserts
+    // (and takes the process down) when a draft graph is handed none.
+    if (!build_options.llama_engine) return error.SkipZigTest;
+    const path = realGguf() orelse return error.SkipZigTest;
+    const R = Adapter(bridge, testing.allocator);
+    try contract.run(&R.table, .{ .model_dir = path, .model_type = "gguf", .config_json = "", .prompt = &.{ 1, 2, 3 }, .settings_json = "{\"seqs\":1,\"mtp_drafts\":2}", .timeout_ms = 120_000, .gate_ms = 10_000 });
+}
+
+test "llama bridge: a channel marker renders its text and end of generation renders nothing on a real GGUF" {
+    if (!build_options.llama_engine) return error.SkipZigTest;
+    const path = realGguf() orelse return error.SkipZigTest;
+    const eng = try bridge.LlamaEngine.open(testing.allocator, path, .{});
+    defer eng.close();
+    const eos = try eng.detokenizeOne(testing.allocator, eng.eosToken());
+    defer testing.allocator.free(eos);
+    try testing.expectEqualStrings("", eos);
+    var checked: usize = 0;
+    for ([_][]const u8{ "<|end_message|>", "<|content_text|>", "<think>", "</think>", "<|channel>" }) |marker| {
+        const ids = try eng.tokenizeText(testing.allocator, marker, false);
+        defer testing.allocator.free(ids);
+        if (ids.len != 1 or eng.isEog(ids[0])) continue;
+        const piece = try eng.detokenizeOne(testing.allocator, ids[0]);
+        defer testing.allocator.free(piece);
+        try testing.expectEqualStrings(marker, piece);
+        checked += 1;
+    }
+    if (checked == 0) return error.SkipZigTest;
+}

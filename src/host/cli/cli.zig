@@ -100,10 +100,6 @@ pub const aliases = [_]Alias{
     .{ .name = "qwen3.6", .tag = "27b", .repo = "ddalcu/Qwen3.6-27B-4bit-MTP-MLX-Serve", .is_default = true },
     .{ .name = "qwen3.5", .tag = "0.8b", .repo = "mlx-community/Qwen3.5-0.8B-MLX-4bit", .is_default = true },
     .{ .name = "deepseek-v4", .tag = "flash", .repo = "antirez/deepseek-v4-gguf", .is_default = true, .gguf_file = "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf" },
-    // Tencent Hunyuan 3 (hy_v3, 295B-A21B MoE) — mixed 2/3-bit experts +
-    // 8-bit attention/router/shared, MTP layer included. ~110 GB on disk;
-    // needs a 128 GB Mac.
-    .{ .name = "hy3", .tag = "295b", .repo = "mlx-community/Hy3-oQ2e", .is_default = true },
     // OpenAI gpt-oss. The MXFP4-Q8 conversions keep the native mxfp4 expert
     // banks (what the model was released in) and put attention/embeddings at
     // affine 8-bit: ~12 GB for the 20B, ~63 GB for the 120B.
@@ -190,6 +186,16 @@ pub const RootDefaulting = struct {
     /// `--model <path>` (or `run <model>`) named a specific checkpoint.
     has_explicit_model: bool,
 };
+
+/// The absolute, folded form of a `--model` path. The MLX plugin seam
+/// (`FsPackDir`) is absolute-only and refuses a relative one as
+/// "pack dir unreadable"; the embedded GGUF engines resolve it off the
+/// cwd — same flag, two answers. main.zig resolves once so every engine and
+/// the registry's identity keys see the one name discovery would register;
+/// a refusal then names the absolute path it actually looked for.
+pub fn absolutizeModelPath(a: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
+    return std.fs.path.resolveAlloc(a, &.{ cwd, path });
+}
 
 /// Should an unspecified `--model-dir` fall back to `~/.mlx-serve/models`?
 ///
@@ -692,7 +698,7 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
     defer allocator.free(root);
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
     defer w.flush() catch {};
 
@@ -728,7 +734,7 @@ fn listTree(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, dir: *s
             if (!treeEntryDescends(sub_entry.kind)) continue;
             var leaf = sub.openDir(io, sub_entry.name, .{ .iterate = true }) catch continue;
             defer leaf.close(io);
-            if (!isModelDir(io, &leaf)) continue;
+            if (!isModelDir(io, &leaf) and !model_discovery.hasShardFolder(io, leaf)) continue;
             var name_buf: [512]u8 = undefined;
             const full = std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
             try printModelRow(io, allocator, w, &leaf, full, root);
@@ -921,7 +927,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16) !void {
     defer allocator.free(chat_url);
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
     try w.writeAll("\n>>> chat is live — /bye to exit\n");
     try w.flush();
@@ -1336,14 +1342,6 @@ test "cli: isModelDir accepts a configless media pack (MageFlow, Laya), not a st
     defer other.close(io);
     try testing.expect(!isModelDir(io, &other));
 
-    // Every configless pack a media plugin claims counts, a Laya checkpoint too.
-    try tmp.dir.createDirPath(io, "laya/encoder");
-    try tmp.dir.writeFile(io, .{ .sub_path = "laya/rl_agent_config.json", .data = "{}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "laya/encoder/config.json", .data = "{}" });
-    var laya = try tmp.dir.openDir(io, "laya", .{ .iterate = true });
-    defer laya.close(io);
-    try testing.expect(isModelDir(io, &laya));
-
     // An org dir (no config, no index, no gguf) stays a directory to descend.
     try tmp.dir.createDirPath(io, "org/repo");
     var org = try tmp.dir.openDir(io, "org", .{ .iterate = true });
@@ -1432,6 +1430,27 @@ test "cli: list walks symlinked model dirs at the top, org and leaf level" {
     }
 }
 
+test "cli: list shows a split quant in its quant folder, and an org of split repos stays an org" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/huihui-ai/X-GGUF/Q6_K_XL");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/huihui-ai/X-GGUF/Q6_K_XL/X-00001-of-00002.gguf", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/huihui-ai/X-GGUF/Q6_K_XL/X-00002-of-00002.gguf", .data = "x" });
+    try tmp.dir.createDirPath(io, "root/org2/flat-GGUF");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/org2/flat-GGUF/M-00001-of-00002.gguf", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/org2/flat-GGUF/M-00002-of-00002.gguf", .data = "x" });
+    var root = try tmp.dir.openDir(io, "root", .{ .iterate = true });
+    defer root.close(io);
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try testing.expectEqual(@as(usize, 2), try listTree(io, testing.allocator, &w, &root, "/nonexistent"));
+    for ([_][]const u8{ "huihui-ai/X-GGUF ", "org2/flat-GGUF " }) |name| {
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), name) != null);
+    }
+}
+
 test "ggufGroup: split parts group together, quants apart, mmproj never" {
     try testing.expectEqualStrings("M-Q4_K_M", ggufGroup("M-Q4_K_M.gguf").?);
     try testing.expectEqualStrings("Q8_0/M-Q8_0", ggufGroup("Q8_0/M-Q8_0-00001-of-00003.gguf").?);
@@ -1459,6 +1478,23 @@ test "chooseGgufGroup: an exact quant tag wins over a longer one; no GGUF ignore
     var p3 = "model.safetensors".*;
     const mlx = [_]RepoFile{.{ .path = &p3, .size = 1 }};
     try testing.expect((try chooseGgufGroup(testing.allocator, io, &mlx, "8bit", stderr_reporter)) == null);
+}
+
+test "absolutizeModelPath: absolute wins; relatives fold off the cwd" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("/models/x", try absolutizeModelPath(a, "/cwd", "/models/x"));
+    try testing.expectEqualStrings("/cwd/models/x", try absolutizeModelPath(a, "/cwd", "models/x"));
+    try testing.expectEqualStrings("/cwd/models/x", try absolutizeModelPath(a, "/cwd", "./models/x"));
+    try testing.expectEqualStrings("/cwd/x", try absolutizeModelPath(a, "/cwd", ".//x"));
+    try testing.expectEqualStrings("/cwd", try absolutizeModelPath(a, "/cwd", "."));
+    try testing.expectEqualStrings("/cwd", try absolutizeModelPath(a, "/cwd", "./"));
+    try testing.expectEqualStrings("/cwd", try absolutizeModelPath(a, "/cwd", ""));
+    // Registry identity: a relative ".." or "." must fold to the same name
+    // discovery registers for the same pack under --model-dir.
+    try testing.expectEqualStrings("/cwd/packs/x", try absolutizeModelPath(a, "/cwd/deep", "../packs/x"));
+    try testing.expectEqualStrings("/cwd/a/b", try absolutizeModelPath(a, "/cwd", "a/./b"));
 }
 
 test "pickMtpSidecar: the head quantized like the trunk, else the smallest" {

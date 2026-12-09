@@ -1,12 +1,14 @@
 //! A streamed spoken reply on `/v1/chat/completions`: OpenAI's `delta.audio`, the text as `transcript` deltas (the
 //! frame slots and mode markers are not text) and the speech as 16-bit PCM `data` deltas as the codec makes it final.
 
+const auth = @import("../http/auth.zig");
 const std = @import("std");
 const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const request_mod = @import("../../sdk/request/request.zig");
 const log = @import("../../sdk/util/log.zig");
+const responses_mod = @import("responses/model.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const MediaSpan = @import("../../sdk/kv/media_span.zig").MediaSpan;
 const mlx_engine = @import("../engines/mlx.zig");
@@ -64,6 +66,7 @@ pub fn handle(
         .max_tokens = max_tokens,
         .timeout_ns = http_server.getTimeoutNs(),
         .enable_pld = false,
+        .recall_loopback = auth.peerIsLoopback(stream),
         .enable_drafter = false,
         .drafter = null,
         .dflash = null,
@@ -82,6 +85,7 @@ pub fn handle(
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,
+        .adapter_id = stream.adapter_id,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,
@@ -146,7 +150,7 @@ pub fn handle(
             allocator.free(tcs);
         }
         for (tcs, 0..) |tc, i| {
-            const tc_id = try std.fmt.allocPrint(allocator, "call_{d}_{d}", .{ id, i });
+            const tc_id = try responses_mod.makeId(stream.io, allocator, "call");
             defer allocator.free(tc_id);
             const delta = try pipeline.streamToolCallDelta(allocator, i, tc_id, tc.name, tc.arguments);
             defer allocator.free(delta);

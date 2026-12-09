@@ -1,6 +1,7 @@
 //! The mlp area's kernel contract: the table-lookup gated activations (SwiGLU, its clamped and joined-row forms, and
 //! the GELU-erf table times up), each bit-equal to the MLX op chain it replaces. Listed in `kernel_contract/registry.zig`.
 //! Known issue: swiglu_clamp turns a NaN gate or up into a finite output (gate 1; `clamp_drops_nan`).
+//! CUDA twin `swiglu.cu`: no rig yet, not registered; `fusedSwiGLU` on CUDA is bit-equal to the chain (same sigmoid table).
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -260,7 +261,7 @@ pub fn register(set: *kc.Set) !void {
 // ── tests ──
 
 test "kernel contract mlp: each declared launch is the shipped wrapper's, byte for byte" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     fa.swiglu_fused_override = true;
     defer fa.swiglu_fused_override = null;

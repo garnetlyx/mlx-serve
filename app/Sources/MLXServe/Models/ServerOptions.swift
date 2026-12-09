@@ -50,9 +50,14 @@ struct ServerOptions: Codable, Equatable {
     /// Optional API key (`--api-key`). When non-empty, remote (non-loopback)
     /// requests to the OpenAI/Anthropic/Ollama APIs AND the index page + metrics
     /// panel require it (Authorization: Bearer / x-api-key / HTTP Basic / query
-    /// param). Loopback is trusted, so this app (127.0.0.1) never needs to send
-    /// it — the key protects the server when bound to the network (0.0.0.0).
+    /// param). The app's own requests carry it (`APIClient.localKey`).
     var apiKey: String = ""
+    /// `--api-key-strict`: loopback must send the key too (off = this Mac is exempt).
+    var apiKeyStrict: Bool = false
+    /// Strict only means something with a key set.
+    var apiKeyStrictActive: Bool {
+        apiKeyStrict && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     /// Tool-call argument auto-correct (`--no-tool-autocorrect` disables). When
     /// true (default, mirrors the server's `g_tool_autocorrect`), parsed
     /// tool-call arguments are coerced to the types the tool schema declares
@@ -173,9 +178,10 @@ struct ServerOptions: Codable, Equatable {
     /// disables the byte cap (count cap still applies). Empty = server default
     /// (2GB, or one session at the working context on qwen4_exp when larger).
     var prefixCacheMem: String = ""
-    /// `--ple-gpu`: Qwen3.8-Flash-Next keeps its ~30 GB n-gram table resident for the GPU
-    /// gather. OFF matches the server: rows are read from the mmapped file on demand.
-    var pleGpu: Bool = false
+    /// `--no-ple-gpu`: Qwen3.8-Flash-Next reads its ~30 GB n-gram table's rows from the mmapped
+    /// file. OFF matches the server default (auto: the GPU gather only when the Mac has room
+    /// for the table plus a 256k-token context).
+    var pleGpuHostRead: Bool = false
     /// SSD tier for the prefix cache. OFF by default because it can persist
     /// gigabytes of KV under ~/.mlx-serve/kv-cache. When on, seen prefixes
     /// survive restarts + RAM evictions (turns a cold 30-50 s long-context
@@ -260,6 +266,9 @@ struct ServerOptions: Codable, Equatable {
     /// results. Applies to MLX, llama.cpp, and ds4 — same handler
     /// boundary on every path. 0 disables.
     var tokenizeCacheEntries: Int = 4
+    /// `--prefill-chunk` (MLX and ds4): the widest prefill chunk in tokens, a ceiling the
+    /// model's own cap still applies below. 0 = the server sizes it for this Mac (flag absent).
+    var prefillChunk: Int = 0
 
     // MARK: Per-request defaults (apply immediately, no restart)
     // 16384, not 4096: a thinking trace + agentic/code answer routinely blew
@@ -311,6 +320,10 @@ struct ServerOptions: Codable, Equatable {
     /// ON = ⌘Q closes the app's windows and keeps the app and the server
     /// running in the menu bar (`QuitCommand`). App-level, like `sandbox`.
     var quitKeepsRunning: Bool = false
+
+    /// ON = a server that exits on its own while serving is relaunched with its own arguments, with backoff
+    /// (`CrashRestartPolicy`), before the crash alert shows. App-level, like `quitKeepsRunning`.
+    var restartOnCrash: Bool = false
 
     // MARK: Voice clone (app-level — NOT a server-launch flag, NOT per-request)
     /// Absolute path to the normalized voice-clone reference clip (24 kHz mono
@@ -553,6 +566,7 @@ struct ServerOptions: Codable, Equatable {
         requestTimeout == other.requestTimeout &&
         enableMetrics == other.enableMetrics &&
         apiKey == other.apiKey &&
+        apiKeyStrictActive == other.apiKeyStrictActive &&
         toolAutocorrect == other.toolAutocorrect &&
         lanShareEnabled == other.lanShareEnabled &&
         lanShareAll == other.lanShareAll &&
@@ -577,7 +591,7 @@ struct ServerOptions: Codable, Equatable {
         hotPrefixCacheEnabled == other.hotPrefixCacheEnabled &&
         prefixCacheEntries == other.prefixCacheEntries &&
         prefixCacheMem == other.prefixCacheMem &&
-        pleGpu == other.pleGpu &&
+        pleGpuHostRead == other.pleGpuHostRead &&
         enablePrefixCacheDisk == other.enablePrefixCacheDisk &&
         prefixCacheDisk == other.prefixCacheDisk &&
         maxResidentMemGB == other.maxResidentMemGB &&
@@ -591,7 +605,8 @@ struct ServerOptions: Codable, Equatable {
         llamaUbatch == other.llamaUbatch &&
         ssdStreaming == other.ssdStreaming &&
         mlxGguf == other.mlxGguf &&
-        tokenizeCacheEntries == other.tokenizeCacheEntries
+        tokenizeCacheEntries == other.tokenizeCacheEntries &&
+        prefillChunk == other.prefillChunk
     }
 
     // MARK: CLI args builder
@@ -692,9 +707,10 @@ struct ServerOptions: Codable, Equatable {
         if enableMetrics {
             args += ["--metrics"]
         }
-        let trimmedApiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedApiKey.isEmpty {
-            args += ["--api-key", trimmedApiKey]
+        // The key rides the environment (`ServerManager.launch`): argv is in the world-readable process table.
+        if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args += ["--api-key-env", AgentConfigs.keyEnv]
+            if apiKeyStrict { args += ["--api-key-strict"] }
         }
         // Emit ONLY when disabled — the server default is on, so a default launch
         // stays flag-free (guarded by testDefaultLaunchOmitsAllMatchDefaultFlags).
@@ -774,7 +790,7 @@ struct ServerOptions: Codable, Equatable {
         if !trimmedPrefixMem.isEmpty {
             args += ["--prefix-cache-mem", trimmedPrefixMem]
         }
-        if pleGpu { args += ["--ple-gpu"] }
+        if pleGpuHostRead { args += ["--no-ple-gpu"] }
         // ALWAYS emit — the SSD tier can persist gigabytes of KV, so the app is
         // authoritative: `off` when the toggle is off (regardless of any server
         // default), the chosen size when on. Mirrors the prefix-cache-entries
@@ -819,6 +835,9 @@ struct ServerOptions: Codable, Equatable {
         // All-engines knob — applies to MLX, llama, and ds4 alike.
         if tokenizeCacheEntries != 4 {
             args += ["--tokenize-cache-entries", "\(tokenizeCacheEntries)"]
+        }
+        if prefillChunk > 0 {
+            args += ["--prefill-chunk", "\(prefillChunk)"]
         }
         // Generation defaults are read per request from generation-settings.json.
         // Opt-in escape hatch — omitted by default so the load pre-flight runs.
@@ -934,6 +953,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Int.self, forKey: .requestTimeout) { requestTimeout = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enableMetrics) { enableMetrics = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .apiKey) { apiKey = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .apiKeyStrict) { apiKeyStrict = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .toolAutocorrect) { toolAutocorrect = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePLD) { enablePLD = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .pldDraftLen) { pldDraftLen = v }
@@ -981,7 +1001,7 @@ extension ServerOptions {
         }
         if let v = storedPrefixEntries { prefixCacheEntries = max(v, 1) }
         if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheMem) { prefixCacheMem = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .pleGpu) { pleGpu = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .pleGpuHostRead) { pleGpuHostRead = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePrefixCacheDisk) { enablePrefixCacheDisk = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheDisk) { prefixCacheDisk = v }
         if !c.contains(.hotPrefixCacheEnabled) && storedPrefixEntries == 0 { enablePrefixCacheDisk = false }
@@ -1003,6 +1023,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .ssdStreaming) { ssdStreaming = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .mlxGguf) { mlxGguf = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .tokenizeCacheEntries) { tokenizeCacheEntries = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .prefillChunk) { prefillChunk = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .defaultMaxTokens) { defaultMaxTokens = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .defaultTemperature) { defaultTemperature = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .defaultTopP) { defaultTopP = v }
@@ -1017,6 +1038,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(SandboxConfig.self, forKey: .sandbox) { sandbox = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .toolsOnlyWhenAsked) { toolsOnlyWhenAsked = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .quitKeepsRunning) { quitKeepsRunning = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .restartOnCrash) { restartOnCrash = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .voiceClonePath) { voiceClonePath = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .voiceCloneEnabled) { voiceCloneEnabled = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .voiceCloneLabel) { voiceCloneLabel = v }
@@ -1141,7 +1163,11 @@ extension ServerOptions {
             needsRestart: true),
         "apiKey": .init(
             title: "API key",
-            explainer: "A key other devices must send to use this server; this Mac never needs it.",
+            explainer: "A key other devices must send to use this server; this Mac is exempt unless the switch below is on.",
+            needsRestart: true),
+        "apiKeyStrict": .init(
+            title: "Require the key on this Mac too",
+            explainer: "Apps on this Mac must send the key as well; this app and the coding agents it launches send it for you.",
             needsRestart: true),
         "lanShareEnabled": .init(
             title: "Share my models on this network",
@@ -1168,8 +1194,8 @@ extension ServerOptions {
             explainer: "The model both Macs serve together; the other Mac needs the same model in its library.",
             needsRestart: true),
         "clusterDevice": .init(
-            title: "Thunderbolt port",
-            explainer: "The port the cable to the other Mac is in.",
+            title: "Thunderbolt cables",
+            explainer: "The ports the cables to the other Mac are in, one row per cable. Cable 1 here is cable 1 on the other Mac, so list the cables in the same order on both Macs.",
             needsRestart: true),
         "clusterCoordinator": .init(
             title: "Host address",
@@ -1259,9 +1285,9 @@ extension ServerOptions {
             title: "Prefix cache memory cap",
             explainer: "The most memory the conversation cache may use; leave blank to choose automatically.",
             needsRestart: true),
-        "pleGpu": .init(
-            title: "Keep n-gram table in memory (Qwen3.8-Flash-Next)",
-            explainer: "Faster long-context Qwen3.8 Flash Next replies for about 30 GB of extra memory.",
+        "pleGpuHostRead": .init(
+            title: "Read n-gram table from disk (Qwen3.8-Flash-Next)",
+            explainer: "Saves about 30 GB while Qwen3.8 Flash Next is loaded. Off means automatic: the server keeps the table on the GPU only when your Mac has room for it and a full-length conversation.",
             needsRestart: true,
             cost: "Memory: about 30 GB more while Qwen3.8-Flash-Next is loaded."),
         "enablePrefixCacheDisk": .init(
@@ -1315,6 +1341,10 @@ extension ServerOptions {
         "ssdStreaming": .init(
             title: "SSD weight streaming",
             explainer: "Read a DeepSeek-V4 GGUF from disk so it runs, a bit slower, on Macs with less memory. MLX packs always load fully into memory.",
+            needsRestart: true),
+        "prefillChunk": .init(
+            title: "Prefill chunk",
+            explainer: "How many prompt tokens MLX and ds4 read at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts.",
             needsRestart: true),
         "tokenizeCacheEntries": .init(
             title: "Tokenize cache entries",

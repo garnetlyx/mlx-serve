@@ -74,6 +74,7 @@ pub const Slot = struct {
     /// The prompt's images for an engine beside MLX (`offload.submit`), pixels owned.
     engine_media: []abi.Media = &.{},
     cache_key: u64 = 0,
+    session: u64 = 0,
     client: metrics_mod.Client = .other,
     request_id: u64 = 0,
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
@@ -114,6 +115,7 @@ pub const Slot = struct {
     has_tools: bool,
     enable_thinking: bool,
     enable_pld: bool,
+    recall_loopback: bool = false,
     enable_drafter: bool,
     drafter: ?*DrafterModel,
     dflash: ?*DflashModel,
@@ -126,12 +128,15 @@ pub const Slot = struct {
     pld_key_len: u32,
     /// Phase 2 (Plan ricky): see SubmitParams.kv_attn_fused.
     kv_attn_fused: bool,
+    kv_attn_verify_fused: bool,
     cached_tokens: u32,
     logprobs_n: u32,
     /// A spoken reply (`SubmitParams.speech`).
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
     serial_reason_logged: bool = false,
     memory_hold_logged: bool = false,
+    /// Since the first memory hold: past `HELD_DRAIN_AFTER_NS` nothing new prefills behind the slot.
+    held_sw: ?@import("../../sdk/util/io_util.zig").Stopwatch = null,
     memory_promised: u64 = 0,
     /// This tick decodes plain (batched) although the slot's MTP head is armed: the
     /// batched forward captures its hidden so the next solo tick can resume speculating.
@@ -183,6 +188,8 @@ pub const Slot = struct {
     metrics_recorded: bool = false,
     /// A kernel warm-up the server serves itself (`warm_requests`): its stats are no client's, so they stay out of the log.
     warm: bool = false,
+    /// The request its model's load times a native drafter's rounds with (`warm_requests.timeRounds`).
+    times_rounds: bool = false,
     /// Inference-thread passes (a prefill, a decode tick) holding this slot, taken
     /// under `queue_mu`. `complete` waits it out: the handler owns sampling state
     /// the pass reads (`think_bound`, `constraint`) and frees it once `complete` returns.
@@ -320,6 +327,7 @@ pub const Slot = struct {
             .media = media_spans,
             .engine_media = engine_media,
             .cache_key = params.cache_key,
+            .session = params.session,
             .client = params.client,
             .request_id = metrics_mod.nextRequestId(),
             .mrope_pos = params.mrope_pos,
@@ -337,6 +345,7 @@ pub const Slot = struct {
             .enable_thinking = params.enable_thinking,
             // A spoken reply forwards one row a slot: no speculative round.
             .enable_pld = params.enable_pld and params.speech == null,
+            .recall_loopback = params.recall_loopback,
             // Muse and Nemotron RADIO DFlash consume vision-conditioned
             // trunk captures; Qwen's external drafter lacks M-RoPE positions.
             .enable_drafter = assistantSidecarEnabledForRequest(
@@ -357,6 +366,7 @@ pub const Slot = struct {
             .pld_draft_len = params.pld_draft_len,
             .pld_key_len = params.pld_key_len,
             .kv_attn_fused = params.kv_attn_fused,
+            .kv_attn_verify_fused = params.kv_attn_verify_fused,
             .cached_tokens = params.cached_tokens,
             .logprobs_n = params.logprobs_n,
             .state = .pending_prefill,
@@ -389,7 +399,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = if (params.ablation) |a| a.key else 0,
+            .cache_variant = if (params.ablation) |a| a.key else params.adapter_id,
             .priority = params.priority,
         };
 
@@ -407,7 +417,9 @@ pub const Slot = struct {
             .mrope_delta = slot.mrope_delta,
             .capture_hidden = null,
             .kv_attn_fused = params.kv_attn_fused,
+            .kv_attn_verify_fused = params.kv_attn_verify_fused,
             .ablation = params.ablation,
+            .adapter_id = params.adapter_id,
         };
 
         return slot;

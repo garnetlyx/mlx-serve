@@ -124,7 +124,7 @@ pub fn parse(body: Fields, inputs: []const []const u8, spec: Spec) Parsed {
     const has_image = body.str("image") != null;
     var rest = inputs;
     if (has_image) {
-        if (edit and !spec.edit) return bad("instruction editing (mode:\"edit\") requires a FLUX.2, Mage-Flow-Edit, or Qwen-Image-2.1 model with its vision tower (re-convert with the current converter)");
+        if (edit and !spec.edit) return bad("instruction editing (mode:\"edit\") requires a FLUX.2, Mage-Flow-Edit, Qwen-Image-2.1 or Ming-Image model with its vision tower (re-convert with the current converter)");
         if (!edit and !spec.img2img) return bad("image-to-image (mode:\"variation\") isn't available for this model — either its VAE encoder failed to load, or this backend has no variation path");
         if (body.float("strength")) |sv| {
             if (!(sv > 0.0 and sv <= 1.0)) return bad("'strength' must be in (0,1]");
@@ -159,7 +159,7 @@ pub fn parse(body: Fields, inputs: []const []const u8, spec: Spec) Parsed {
         j.guidance_scale = @floatCast(g);
     }
     if (body.str("negative_prompt")) |np| j.negative_prompt = np;
-    if (j.guidance_scale != 1.0 and !spec.guidance) return bad("'guidance_scale' requires a FLUX.2, Qwen-Image or MOSS-Image model");
+    if (j.guidance_scale != 1.0 and !spec.guidance) return bad("'guidance_scale' requires a FLUX.2, Krea 2 Raw, Qwen-Image or MOSS-Image model");
     if (body.get("ref_resolution")) |_| {
         const rr = body.uint("ref_resolution") orelse return bad("'ref_resolution' must be in [256,1024]");
         if (rr < 256 or rr > 1024) return bad("'ref_resolution' must be in [256,1024]");
@@ -215,14 +215,12 @@ pub fn parseSize(size: []const u8) ?Dims {
 /// A multiple of 32 in [256, 1536] (FLUX.2 klein's crop granularity); 0 = the 1024 default.
 pub fn clamp32(v: u32) u32 {
     if (v == 0) return 1024;
-    const rounded = ((v + 31) / 32) * 32;
-    return std.math.clamp(rounded, 256, 1536);
+    return (std.math.clamp(v, 256, 1536) + 31) / 32 * 32;
 }
 
 /// A multiple of 16 in [256, 2048] (one latent token per 16x16 tile).
 pub fn clamp16(v: u32) u32 {
-    const rounded = ((v + 15) / 16) * 16;
-    return std.math.clamp(rounded, 256, 2048);
+    return (std.math.clamp(v, 256, 2048) + 15) / 16 * 16;
 }
 
 /// An edit reference's own grid: its aspect at most ~1 MP, each side floored to /32, never upscaled, at least 32.
@@ -337,7 +335,7 @@ test "image request: rebalance, guidance and the Qwen-only fields follow the spe
     const k = (try parsed("{\"prompt\":\"a\",\"cond_weights\":[1,2,3]}", &.{}, .{ .cond_weights = 3 })).ok;
     try testing.expectEqualSlices(f32, &.{ 1, 2, 3 }, k.condWeights().?);
     try expectBad("{\"prompt\":\"a\",\"cond_weights\":[1,2]}", &.{}, .{ .cond_weights = 3 }, "'cond_weights' needs exactly one value per tapped layer for this model");
-    try expectBad("{\"prompt\":\"a\",\"guidance_scale\":3}", &.{}, .{}, "'guidance_scale' requires a FLUX.2, Qwen-Image or MOSS-Image model");
+    try expectBad("{\"prompt\":\"a\",\"guidance_scale\":3}", &.{}, .{}, "'guidance_scale' requires a FLUX.2, Krea 2 Raw, Qwen-Image or MOSS-Image model");
     try expectBad("{\"prompt\":\"a\",\"transparent\":true}", &.{}, .{}, "'transparent' requires a Qwen-Image model");
     try expectBad("{\"prompt\":\"a\",\"ref_resolution\":512}", &.{}, .{}, "'ref_resolution' requires a Qwen-Image model");
     try testing.expectEqual(@as(u32, 512), (try parsed("{\"prompt\":\"a\",\"ref_resolution\":512}", &.{}, .{ .ref_resolution = true })).ok.ref_resolution);
@@ -362,4 +360,11 @@ test "image request: a canvas past the headroom is refused with its size and bot
     const v = canvasRefusal(&req, 2048, 1024, 3 << 30, 1 << 30).?;
     try testing.expect(v.code == .unsupported);
     try testing.expectEqualStrings("2048x1024 needs ~3.0 GB of GPU memory but 1.0 GB is free: shrink 'size' or unload another model", buf[0..len]);
+}
+
+test "image request: a size near the u32 limit clamps to the cap instead of overflowing" {
+    try testing.expectEqual(@as(u32, 2048), clamp16(std.math.maxInt(u32)));
+    try testing.expectEqual(@as(u32, 2048), clamp16(4294967281));
+    try testing.expectEqual(@as(u32, 1536), clamp32(std.math.maxInt(u32)));
+    try testing.expectEqual(@as(u32, 1536), clamp32(4294967265));
 }

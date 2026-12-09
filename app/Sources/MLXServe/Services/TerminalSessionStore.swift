@@ -118,6 +118,12 @@ final class TerminalSessionStore: ObservableObject {
         SandboxAgentRegistry.all.first { $0.id == s.agentId }
     }
 
+    /// fx's config has no key slot we know of, so the server it would talk to must not demand one from loopback.
+    nonisolated static func keylessRefusal(_ cli: LauncherCLI, launched: ServerOptions?) -> String? {
+        guard cli == .fx, launched?.apiKeyStrictActive == true else { return nil }
+        return L10n.format("%@ can't send this server's API key; turn off \"Require the key on this Mac too\" and restart the server", cli.displayName)
+    }
+
     private func preflightAndLaunch(into id: UUID) {
         guard let s = sessions.session(id) else { return }
         if s.kind == .host {
@@ -131,24 +137,18 @@ final class TerminalSessionStore: ObservableObject {
                 sessions.markFailed(id, message: L10n.format("the server isn't running — load a model first; %@ talks to it", cli.displayName))
                 return
             }
+            if let refusal = Self.keylessRefusal(cli, launched: server.liveLaunchedOptions) {
+                sessions.markFailed(id, message: refusal)
+                return
+            }
             let budget = server.chatModelInfo?.agentBudget ?? AgentBudget.fallback
             warnIfSmallContext(agentId: cli.id, budget: budget)
-            let run = { (detection: OpenCodeDetection?) in
-                let cmd = CLILauncher.launchCommand(
-                    cli, baseURL: self.server.baseURL, servedModelId: self.server.chatModelId ?? "mlx-serve",
-                    budget: budget,
-                    entries: AgentModelEntry.chatEntries(from: self.server.allModels),
-                    workingDirectory: s.workspace, resume: s.resumes, opencodeDetection: detection)
-                self.install(handle: self.makeHandle(id: id, executable: cmd.executable, args: cmd.args), cli: nil, for: id)
-            }
-            guard cli.id == "opencode" || cli.id == "opencode2" else { run(nil); return }
-            // The OpenCode version probe runs a login shell: off the main thread, like `detectInstalled`.
-            let forcedV2 = cli.id == "opencode2"
-            Task {
-                let detection = await Task.detached { CLILauncher.probeOpenCode(forcedV2: forcedV2) }.value
-                guard sessions.session(id)?.phase == .preparing else { return }
-                run(detection)
-            }
+            let cmd = CLILauncher.launchCommand(
+                cli, baseURL: server.baseURL, servedModelId: server.chatModelId ?? "mlx-serve",
+                budget: budget,
+                entries: AgentModelEntry.chatEntries(from: server.allModels),
+                workingDirectory: s.workspace, resume: s.resumes)
+            install(handle: makeHandle(id: id, executable: cmd.executable, args: cmd.args), cli: nil, for: id)
             return
         }
         let agent = sandboxAgent(s)

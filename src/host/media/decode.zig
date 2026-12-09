@@ -10,7 +10,6 @@ const glm_vision = @import("../../plugins/glm5_next/vision.zig");
 const dsv41_vision = @import("../../plugins/deepseek_v41/vision.zig");
 const radio_vision = @import("../../plugins/nemotron_h/radio_vision.zig");
 const log = @import("../../sdk/util/log.zig");
-const plugin_media = @import("plugin_media.zig");
 const stb = @import("stb");
 const webp = @import("webp");
 const testing = std.testing;
@@ -48,9 +47,12 @@ pub const DecodedRgb = struct {
     rgb: []u8,
     w: u32,
     h: u32,
+    /// The image as decoded, RGBA8 with straight alpha, when it has transparency; empty when opaque.
+    rgba: []u8 = &.{},
 
     pub fn deinit(self: DecodedRgb, allocator: std.mem.Allocator) void {
         allocator.free(self.rgb);
+        if (self.rgba.len > 0) allocator.free(self.rgba);
     }
 };
 
@@ -58,37 +60,149 @@ pub fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8, composi
     var w: c_int = 0;
     var h: c_int = 0;
     var channels: c_int = 0;
-    // stb first (JPEG/PNG/GIF first frame/BMP) — 4 channels so transparency composites onto white.
+    // stb first (JPEG/PNG/GIF first frame/BMP), then libwebp, both as RGBA so transparency is read one way.
     if (stb.stbi_load_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels, 4)) |rgba| {
         defer stb.stbi_image_free(rgba);
-        const total_px: usize = @intCast(w * h);
-        const rgb = allocator.alloc(u8, total_px * 3) catch return null;
-        for (0..total_px) |i| {
-            const a: u16 = if (composite_alpha) rgba[i * 4 + 3] else 255;
-            const inv_a = 255 - a;
-            rgb[i * 3 + 0] = @intCast((a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255) / 255);
-            rgb[i * 3 + 1] = @intCast((a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255) / 255);
-            rgb[i * 3 + 2] = @intCast((a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255) / 255);
-        }
-        return .{ .rgb = rgb, .w = @intCast(w), .h = @intCast(h) };
+        return fromRgba(allocator, rgba[0 .. @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4], @intCast(w), @intCast(h), composite_alpha);
     }
-
-    var webp_w: c_int = 0;
-    var webp_h: c_int = 0;
-    const decoded = webp.WebPDecodeRGB(encoded.ptr, encoded.len, &webp_w, &webp_h) orelse return null;
+    const decoded = webp.WebPDecodeRGBA(encoded.ptr, encoded.len, &w, &h) orelse return null;
     defer webp.WebPFree(decoded);
-    const total: usize = @as(usize, @intCast(webp_w)) * @as(usize, @intCast(webp_h)) * 3;
-    const rgb = allocator.alloc(u8, total) catch return null;
-    @memcpy(rgb, decoded[0..total]);
-    return .{ .rgb = rgb, .w = @intCast(webp_w), .h = @intCast(webp_h) };
+    return fromRgba(allocator, decoded[0 .. @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4], @intCast(w), @intCast(h), composite_alpha);
+}
+
+const media_lanes = 16;
+
+/// Exact u16 `/ 255` by shift-add for `x` in `[0, 65025]`, covering the
+/// composite numerator `a * c + (255 - a) * 255 <= 255 * 255`.
+inline fn div255(x: u16) u16 {
+    return (x + 1 + (x >> 8)) >> 8;
+}
+
+inline fn div255v(x: @Vector(media_lanes, u16)) @Vector(media_lanes, u16) {
+    const one: @Vector(media_lanes, u16) = @splat(1);
+    const eight: @Vector(media_lanes, u4) = @splat(8);
+    return (x + one + (x >> eight)) >> eight;
+}
+
+// Deinterleave masks over one 64-byte block of 16 RGBA pixels.
+const rgba_r: [media_lanes]i32 = .{ 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60 };
+const rgba_g: [media_lanes]i32 = .{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61 };
+const rgba_b: [media_lanes]i32 = .{ 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62 };
+const rgba_a: [media_lanes]i32 = .{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63 };
+
+const rgba_rg: [2 * media_lanes]i32 = blk: {
+    var m: [2 * media_lanes]i32 = undefined;
+    for (0..media_lanes) |i| {
+        m[2 * i] = @intCast(i);
+        m[2 * i + 1] = ~@as(i32, @intCast(i));
+    }
+    break :blk m;
+};
+
+const rgba_out: [3 * media_lanes]i32 = blk: {
+    var m: [3 * media_lanes]i32 = undefined;
+    for (0..media_lanes) |i| {
+        m[3 * i] = @intCast(2 * i);
+        m[3 * i + 1] = @intCast(2 * i + 1);
+        m[3 * i + 2] = ~@as(i32, @intCast(i));
+    }
+    break :blk m;
+};
+
+const rgba_drop_a: [3 * media_lanes]i32 = blk: {
+    var m: [3 * media_lanes]i32 = undefined;
+    for (0..media_lanes) |i| {
+        m[3 * i] = @intCast(4 * i);
+        m[3 * i + 1] = @intCast(4 * i + 1);
+        m[3 * i + 2] = @intCast(4 * i + 2);
+    }
+    break :blk m;
+};
+
+/// Convert `total_px` RGBA8 pixels into packed RGB8 (composited onto white when
+/// `composite_alpha` is true, or alpha-dropped otherwise) and return whether
+/// every pixel had alpha == 255.
+fn rgbaToRgb(rgb: []u8, rgba: []const u8, total_px: usize, composite_alpha: bool) bool {
+    const V16u8 = @Vector(media_lanes, u8);
+    const V16u16 = @Vector(media_lanes, u16);
+    const V32u8 = @Vector(2 * media_lanes, u8);
+    const V48u8 = @Vector(3 * media_lanes, u8);
+    var alpha_and: V16u8 = @splat(255);
+    var i: usize = 0;
+    if (composite_alpha) {
+        const c255: V16u16 = @splat(255);
+        while (i + media_lanes <= total_px) : (i += media_lanes) {
+            const block: @Vector(4 * media_lanes, u8) = rgba[i * 4 ..][0 .. 4 * media_lanes].*;
+            const r: V16u16 = @shuffle(u8, block, undefined, rgba_r);
+            const g: V16u16 = @shuffle(u8, block, undefined, rgba_g);
+            const b: V16u16 = @shuffle(u8, block, undefined, rgba_b);
+            const a_u8: V16u8 = @shuffle(u8, block, undefined, rgba_a);
+            alpha_and &= a_u8;
+            const a: V16u16 = a_u8;
+            const white = (c255 - a) * c255;
+            const ro: V16u8 = @intCast(div255v(a * r + white));
+            const go: V16u8 = @intCast(div255v(a * g + white));
+            const bo: V16u8 = @intCast(div255v(a * b + white));
+            const rg: V32u8 = @shuffle(u8, ro, go, rgba_rg);
+            const out: V48u8 = @shuffle(u8, rg, bo, rgba_out);
+            rgb[i * 3 ..][0 .. 3 * media_lanes].* = out;
+        }
+        var opaque_all = @reduce(.And, alpha_and) == 255;
+        while (i < total_px) : (i += 1) {
+            const a_byte = rgba[i * 4 + 3];
+            opaque_all = opaque_all and a_byte == 255;
+            const a: u16 = a_byte;
+            const inv_a = 255 - a;
+            rgb[i * 3 + 0] = @intCast(div255(a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255));
+            rgb[i * 3 + 1] = @intCast(div255(a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255));
+            rgb[i * 3 + 2] = @intCast(div255(a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255));
+        }
+        return opaque_all;
+    } else {
+        while (i + media_lanes <= total_px) : (i += media_lanes) {
+            const block: @Vector(4 * media_lanes, u8) = rgba[i * 4 ..][0 .. 4 * media_lanes].*;
+            const a_u8: V16u8 = @shuffle(u8, block, undefined, rgba_a);
+            alpha_and &= a_u8;
+            const out: V48u8 = @shuffle(u8, block, undefined, rgba_drop_a);
+            rgb[i * 3 ..][0 .. 3 * media_lanes].* = out;
+        }
+        var opaque_all = @reduce(.And, alpha_and) == 255;
+        while (i < total_px) : (i += 1) {
+            opaque_all = opaque_all and rgba[i * 4 + 3] == 255;
+            rgb[i * 3 + 0] = rgba[i * 4 + 0];
+            rgb[i * 3 + 1] = rgba[i * 4 + 1];
+            rgb[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        return opaque_all;
+    }
+}
+
+/// RGB composited onto white (or alpha dropped), keeping the RGBA when any pixel is not opaque.
+fn fromRgba(allocator: std.mem.Allocator, rgba: []const u8, w: u32, h: u32, composite_alpha: bool) ?DecodedRgb {
+    const total_px = @as(usize, w) * h;
+    const rgb = allocator.alloc(u8, total_px * 3) catch return null;
+    const opaque_all = rgbaToRgb(rgb, rgba, total_px, composite_alpha);
+    if (opaque_all) return .{ .rgb = rgb, .w = w, .h = h };
+    const kept = allocator.dupe(u8, rgba) catch {
+        allocator.free(rgb);
+        return null;
+    };
+    return .{ .rgb = rgb, .w = w, .h = h, .rgba = kept };
 }
 
 pub fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
     const target: u32 = 768; // Gemma 4 default for square images
-    if (vp.mode == .plugin) return plugin_media.prepareImage(allocator, @ptrCast(@alignCast(vp.plugin.?)), encoded);
 
     const src = decodeRgbOwned(allocator, encoded, vp.composite_alpha) orelse return null;
-    if (vp.mode == .plugin_rgb) return .{ .pixels = src.rgb, .width = src.w, .height = src.h };
+    if (vp.mode == .plugin_rgb) {
+        // An image with transparency carries its RGBA behind its RGB, one buffer: the plugin composites its own way.
+        if (src.rgba.len == 0) return .{ .pixels = src.rgb, .width = src.w, .height = src.h };
+        defer src.deinit(allocator);
+        const both = allocator.alloc(u8, src.rgb.len + src.rgba.len) catch return null;
+        @memcpy(both[0..src.rgb.len], src.rgb);
+        @memcpy(both[src.rgb.len..], src.rgba);
+        return .{ .pixels = both, .width = src.w, .height = src.h };
+    }
     defer src.deinit(allocator);
     const px = src.rgb.ptr;
     const src_w: u32 = src.w;
@@ -379,7 +493,7 @@ test "decodeRgbOwned reads a GIF's first frame and a BMP, the formats the Anthro
     const bmp = "\x42\x4d\x46\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00\x01\x00\x18\x00\x00\x00\x00\x00\x10\x00\x00\x00\xc4\x0e\x00\x00\xc4\x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x00\x00\xff\xff\xff\x00\x00\x00\x00\xff\x00\xff\x00\x00\x00";
     for ([_][]const u8{ gif, bmp }) |bytes| {
         const d = decodeRgbOwned(std.testing.allocator, bytes, true) orelse return error.TestUnexpectedResult;
-        defer std.testing.allocator.free(d.rgb);
+        defer d.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u32, 2), d.w);
         try std.testing.expectEqual(@as(u32, 2), d.h);
         try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255 }, d.rgb);
@@ -397,6 +511,50 @@ test "clef: transparent image RGB follows the checkpoint processor" {
     defer rgb.deinit(a);
     try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, composited.rgb[0..3]);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, rgb.rgb[0..3]);
+}
+
+// Bar: a PNG and a WebP with transparency composite onto white alike, and both keep their RGBA; an opaque image none.
+test "decode: transparency composites onto white from a PNG and a WebP alike, and the RGBA is kept" {
+    const a = std.testing.allocator;
+    const readFile = @import("../../plugins/clef/http_test.zig").readFile;
+    const png = try readFile(std.testing.io, "tests/fixtures/robot.png");
+    defer a.free(png);
+    const p = decodeRgbOwned(a, png, true) orelse return error.BadImage;
+    defer p.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, p.rgb[0..3]);
+    try std.testing.expectEqual(@as(usize, p.w) * p.h * 4, p.rgba.len);
+    try std.testing.expectEqual(@as(u8, 0), p.rgba[3]);
+    // 4 x 4: pixel 0 clear (10, 20, 30 under it), pixel 1 (200, 100, 50) at alpha 128, the rest opaque.
+    const webp_bytes = try readFile(std.testing.io, "tests/fixtures/alpha_4x4.webp");
+    defer a.free(webp_bytes);
+    const w = decodeRgbOwned(a, webp_bytes, true) orelse return error.BadImage;
+    defer w.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 227, 177, 152, 40, 80, 120 }, w.rgb[0..9]);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 0, 200, 100, 50, 128 }, w.rgba[0..8]);
+    const jpeg = try readFile(std.testing.io, "tests/fixtures/house.jpeg");
+    defer a.free(jpeg);
+    const j = decodeRgbOwned(a, jpeg, true) orelse return error.BadImage;
+    defer j.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), j.rgba.len);
+}
+
+// Bar: an in-tree plugin's image (`.plugin_rgb`) carries its RGBA behind its RGB in the one `pixels` buffer.
+test "decode: a plugin's transparent image carries its RGBA behind its RGB, an opaque one RGB only" {
+    const a = std.testing.allocator;
+    const readFile = @import("../../plugins/clef/http_test.zig").readFile;
+    const png = try readFile(std.testing.io, "tests/fixtures/robot.png");
+    defer a.free(png);
+    const img = decodeImageToPixels(a, png, .{ .mode = .plugin_rgb }) orelse return error.BadImage;
+    defer a.free(img.pixels);
+    const n = @as(usize, img.width) * img.height;
+    try std.testing.expectEqual(n * 7, img.pixels.len);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, img.pixels[0..3]);
+    try std.testing.expectEqual(@as(u8, 0), img.pixels[n * 3 + 3]);
+    const jpeg = try readFile(std.testing.io, "tests/fixtures/house.jpeg");
+    defer a.free(jpeg);
+    const opaque_img = decodeImageToPixels(a, jpeg, .{ .mode = .plugin_rgb }) orelse return error.BadImage;
+    defer a.free(opaque_img.pixels);
+    try std.testing.expectEqual(@as(usize, opaque_img.width) * opaque_img.height * 3, opaque_img.pixels.len);
 }
 
 test "RequestMedia frees every decoded buffer it was handed" {
@@ -497,4 +655,42 @@ test "radio video frames share frame 0's patch grid" {
     try testing.expectEqual(@as(usize, 2 * 3 * 576 * 448 * 4), vid.pixels.len);
     const broken = [_][]const u8{ url, "data:image/png;base64,AAAA" };
     try testing.expect(decodeVideoUrlContent(a, &broken, vp) == null);
+}
+
+test "rgbaToRgb and div255 match scalar across 0..65025, edge lengths, and per-lane non-opaque" {
+    const a = testing.allocator;
+    for (0..65026) |x| try testing.expectEqual(@as(u16, @intCast(x / 255)), div255(@intCast(x)));
+
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 65 }) |n| {
+        const rgba = try a.alloc(u8, n * 4);
+        defer a.free(rgba);
+        const want = try a.alloc(u8, n * 3);
+        defer a.free(want);
+        const got = try a.alloc(u8, n * 3);
+        defer a.free(got);
+        for (rgba, 0..) |*p, idx| p.* = @truncate(idx *% 37 +% (idx % 5) *% 63);
+        for ([_]bool{ true, false }) |composite| {
+            var want_opaque = true;
+            for (0..n) |i| {
+                want_opaque = want_opaque and rgba[i * 4 + 3] == 255;
+                const al: u16 = if (composite) rgba[i * 4 + 3] else 255;
+                for (0..3) |c| want[i * 3 + c] = @intCast((al * rgba[i * 4 + c] + (255 - al) * 255) / 255);
+            }
+            try testing.expectEqual(want_opaque, rgbaToRgb(got, rgba, n, composite));
+            try testing.expectEqualSlices(u8, want, got);
+        }
+    }
+
+    // Per-lane non-opaque detection across 2 full 16-px blocks + 3-px tail.
+    var rgba: [35 * 4]u8 = @splat(255);
+    const all_op = fromRgba(a, &rgba, 35, 1, true) orelse return error.TestUnexpectedResult;
+    defer all_op.deinit(a);
+    try testing.expectEqual(@as(usize, 0), all_op.rgba.len);
+    for (0..35) |pos| {
+        rgba[pos * 4 + 3] = 254;
+        defer rgba[pos * 4 + 3] = 255;
+        const d = fromRgba(a, &rgba, 35, 1, true) orelse return error.TestUnexpectedResult;
+        defer d.deinit(a);
+        try testing.expectEqualSlices(u8, &rgba, d.rgba);
+    }
 }

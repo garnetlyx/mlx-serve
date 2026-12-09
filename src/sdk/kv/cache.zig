@@ -221,6 +221,83 @@ pub const KVCache = struct {
         self.step = snap.step;
     }
 
+    /// What a restore at `pos` (null: where the rings stand) needs from every sliding ring, copied: the window behind
+    /// it and `tail_slack` rows more, from a `ring_drop_align` boundary; the other layers left empty. Decode moves a
+    /// ring past its prompt, so a later turn that leaves the answer early restores here (`restoreRingTail`). Null when
+    /// no ring holds those rows.
+    pub fn ringTail(self: *const KVCache, at: ?usize, s: mlx.mlx_stream) !?KVCacheSnapshot {
+        const out = try self.allocator.alloc(KVCacheEntry, self.entries.len);
+        for (out) |*e| e.* = newEmptyKVEntry();
+        var snap: KVCacheSnapshot = .{ .entries = out, .step = 0, .allocator = self.allocator, .config = self.config };
+        errdefer snap.deinit();
+        var rings: usize = 0;
+        for (self.entries, out) |src, *dst| {
+            if (!src.initialized or src.keep == 0 or src.window == 0) continue;
+            const pos = at orelse src.offset;
+            snap.step = pos;
+            const from = (pos -| (src.window + tail_slack)) / ring_drop_align * ring_drop_align;
+            if (from < src.base or pos > src.offset) {
+                snap.deinit();
+                return null;
+            }
+            dst.offset = pos;
+            dst.initialized = true;
+            dst.base = from;
+            dst.keep = src.keep;
+            dst.window = src.window;
+            const a = from - src.base;
+            const b = pos - src.base;
+            inline for (.{ "keys", "values", "keys_scales", "keys_biases", "values_scales", "values_biases" }, 0..) |f, k| {
+                if (k < 2 or self.config.scheme != .off) {
+                    const copy = try sliceRowsOwned(@field(src, f), a, b, s);
+                    _ = mlx.mlx_array_free(@field(dst.*, f));
+                    @field(dst.*, f) = copy;
+                }
+            }
+            rings += 1;
+        }
+        if (rings == 0) {
+            snap.deinit();
+            return null;
+        }
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (out) |*e| {
+            if (!e.initialized) continue;
+            inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+                if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+            }
+        }
+        try mlx.check(mlx.mlx_eval(vec));
+        return snap;
+    }
+
+    /// Bind a `ringTail` over the ring layers of a cache just restored from its entry: they then stand at the
+    /// tail's position, sharing its rows (a write grows into a fresh buffer). Every other layer is untouched.
+    pub fn restoreRingTail(self: *KVCache, tail: *const KVCacheSnapshot) !void {
+        std.debug.assert(self.entries.len == tail.entries.len);
+        for (self.entries, tail.entries) |*dst, src| {
+            if (!src.initialized) continue;
+            freeKVEntry(dst);
+            dst.* = newEmptyKVEntry();
+            dst.offset = src.offset;
+            dst.initialized = true;
+            dst.base = src.base;
+            dst.keep = src.keep;
+            dst.window = src.window;
+            try mlx.check(mlx.mlx_array_set(&dst.keys, src.keys));
+            try mlx.check(mlx.mlx_array_set(&dst.values, src.values));
+            if (self.config.scheme != .off) {
+                try mlx.check(mlx.mlx_array_set(&dst.keys_scales, src.keys_scales));
+                try mlx.check(mlx.mlx_array_set(&dst.keys_biases, src.keys_biases));
+                try mlx.check(mlx.mlx_array_set(&dst.values_scales, src.values_scales));
+                try mlx.check(mlx.mlx_array_set(&dst.values_biases, src.values_biases));
+            }
+            dst.shared_view = true;
+            dst.shared_rows = src.offset - src.base;
+        }
+    }
+
     const chunk_step = 256;
 
     /// Cap on the slack a single growth event adds, in tokens. Keeps the
@@ -376,6 +453,93 @@ pub const KVCache = struct {
         errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_slice(&out, stacked, &start, 4, &stop, 4, &strides, 4, s));
         return out;
+    }
+
+    fn sliceSeqSpan(s: mlx.mlx_stream, arr: mlx.mlx_array, from: u32, len: u32) !mlx.mlx_array {
+        const sh = mlx.getShape(arr);
+        const start = [_]c_int{ 0, 0, @intCast(from), 0 };
+        const stop = [_]c_int{ sh[0], sh[1], @intCast(from + len), sh[3] };
+        const strides = [_]c_int{ 1, 1, 1, 1 };
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_slice(&out, arr, &start, 4, &stop, 4, &strides, 4, s));
+        return out;
+    }
+
+    /// Appends variable-length slices of `k`/`v` `[1, H, T, D]` to `caches[0..n]` at `layer` (`caches[i]` gets
+    /// `lens[i]` rows from `starts[i]`; sliding ring when `ring > 0`). Homogeneous affine caches (4- or 8-bit)
+    /// quantize `k` and `v` once across all lanes and skip unused dense dequant views.
+    pub fn appendSpans(
+        k: mlx.mlx_array,
+        v: mlx.mlx_array,
+        caches: []const *KVCache,
+        starts: []const u32,
+        lens: []const u32,
+        layer: u32,
+        window: u32,
+        ring: u32,
+        s: mlx.mlx_stream,
+    ) !void {
+        if (caches.len == 0) return;
+        const first = caches[0].config;
+        var all_affine = first.scheme == .affine and (first.bits == 4 or first.bits == 8);
+        if (all_affine) {
+            for (caches[1..]) |cache| {
+                if (cache.config.scheme != .affine or cache.config.bits != first.bits or cache.config.group_size != first.group_size) {
+                    all_affine = false;
+                    break;
+                }
+            }
+        }
+        if (all_affine) {
+            var new_kq = try kv_quant.quantizeAffine(s, k, first.group_size, first.bits);
+            defer new_kq.deinit();
+            var new_vq = try kv_quant.quantizeAffine(s, v, first.group_size, first.bits);
+            defer new_vq.deinit();
+            const total_t: u32 = @intCast(mlx.getShape(new_kq.q)[2]);
+            for (caches, starts, lens) |cache, from, len| {
+                if (ring > 0) {
+                    const e = &cache.entries[layer];
+                    e.keep = ring;
+                    e.window = window;
+                }
+                if (from == 0 and len == total_t) {
+                    try cache.writeAffineChunk(layer, new_kq, new_vq, s, 0);
+                    continue;
+                }
+                const kq_q = try sliceSeqSpan(s, new_kq.q, from, len);
+                defer _ = mlx.mlx_array_free(kq_q);
+                const kq_s = try sliceSeqSpan(s, new_kq.scales, from, len);
+                defer _ = mlx.mlx_array_free(kq_s);
+                const kq_b = try sliceSeqSpan(s, new_kq.biases, from, len);
+                defer _ = mlx.mlx_array_free(kq_b);
+                const vq_q = try sliceSeqSpan(s, new_vq.q, from, len);
+                defer _ = mlx.mlx_array_free(vq_q);
+                const vq_s = try sliceSeqSpan(s, new_vq.scales, from, len);
+                defer _ = mlx.mlx_array_free(vq_s);
+                const vq_b = try sliceSeqSpan(s, new_vq.biases, from, len);
+                defer _ = mlx.mlx_array_free(vq_b);
+                try cache.writeAffineChunk(
+                    layer,
+                    .{ .q = kq_q, .scales = kq_s, .biases = kq_b },
+                    .{ .q = vq_q, .scales = vq_s, .biases = vq_b },
+                    s,
+                    0,
+                );
+            }
+            return;
+        }
+        for (caches, starts, lens) |cache, from, len| {
+            const k_slot = try sliceSeqSpan(s, k, from, len);
+            defer _ = mlx.mlx_array_free(k_slot);
+            const v_slot = try sliceSeqSpan(s, v, from, len);
+            defer _ = mlx.mlx_array_free(v_slot);
+            var view = if (ring > 0)
+                try cache.updateSliding(layer, k_slot, v_slot, s, 0, window, ring)
+            else
+                try cache.update(layer, k_slot, v_slot, s, 0);
+            view.deinit();
+        }
     }
 
     fn appendAffineBatched(
@@ -572,9 +736,11 @@ pub const KVCache = struct {
     /// A grow: the capacity to allocate, and which of the current rows move into it.
     const Grow = struct { cap: c_int, drop: usize, kept: usize };
 
+    pub const tail_slack = @import("../config/sliding_ring.zig").tail_slack;
+
     /// A sliding ring drops rows in whole blocks of this many, so a whole-buffer view keeps the absolute key-block
     /// boundaries of the hd-256 band kernel (`attn256.metal` BK) and sums as a full buffer does, bit for bit.
-    pub const ring_drop_align = 32;
+    pub const ring_drop_align = @import("../config/sliding_ring.zig").drop_align;
 
     /// The grow a write of `new_len` rows needs, or null. A sliding ring carries only its newest
     /// `keep` rows (up to one drop block more) across and ignores the request's reservation, which sizes a full buffer.
@@ -686,7 +852,7 @@ pub const KVCache = struct {
         try buildSliceView(s, &entry.key_view, entry.keys, total, view_start);
         try buildSliceView(s, &entry.value_view, entry.values, total, view_start);
 
-        return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
+        return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = @intCast(bufferCapacity(entry.keys)) };
     }
 
     /// Read-side accessor: return a dense `[B,H,T,D]` K/V pair for the layer.
@@ -698,7 +864,7 @@ pub const KVCache = struct {
         const entry = &self.entries[layer];
         if (entry.initialized and entry.key_view.ctx == null) try self.rebuildViews(entry, s);
         switch (self.config.scheme) {
-            .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false },
+            .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = if (entry.initialized) @intCast(bufferCapacity(entry.keys)) else 0 },
             .affine => {
                 if (!entry.initialized) {
                     return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
@@ -1011,6 +1177,19 @@ pub const KVCacheSnapshot = struct {
         self.allocator.free(self.entries);
     }
 
+    /// Bytes its arrays hold (the buffers' capacity, which a shared snapshot keeps alive).
+    pub fn bytes(self: *const KVCacheSnapshot) u64 {
+        var total: u64 = 0;
+        for (self.entries) |e| {
+            if (!e.initialized) continue;
+            const arrays = [_]mlx.mlx_array{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases };
+            for (arrays[0..if (self.config.scheme != .off) 6 else 2]) |arr| {
+                total += @as(u64, mlx.mlx_array_size(arr)) * @as(u64, mlx.mlx_array_itemsize(arr));
+            }
+        }
+        return total;
+    }
+
     /// Shortest length this snapshot restores to: a sliding ring must still hold the window
     /// behind it. 0 when no ring has dropped a row.
     pub fn ringFloor(self: *const KVCacheSnapshot) usize {
@@ -1094,12 +1273,114 @@ pub const KVCacheSnapshot = struct {
 /// Slice `[0:rows]` on axis 2 and force a real copy (see
 /// `materializedOwnedCopy` for why a plain slice keeps the parent alive).
 fn trimRowsOwned(x: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    return sliceRowsOwned(x, 0, rows, s);
+}
+
+/// `trimRowsOwned` over buffer rows `[from, to)`.
+fn sliceRowsOwned(x: mlx.mlx_array, from: usize, to: usize, s: mlx.mlx_stream) !mlx.mlx_array {
     const sh = mlx.mlx_array_shape(x);
     var sliced = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sliced);
-    const start = [_]c_int{ 0, 0, 0, 0 };
-    const stop = [_]c_int{ sh[0], sh[1], @intCast(rows), sh[3] };
+    const start = [_]c_int{ 0, 0, @intCast(from), 0 };
+    const stop = [_]c_int{ sh[0], sh[1], @intCast(to), sh[3] };
     const strides = [_]c_int{ 1, 1, 1, 1 };
     try mlx.check(mlx.mlx_slice(&sliced, x, &start, 4, &stop, 4, &strides, 4, s));
     return materializedOwnedCopy(s, sliced);
+}
+
+// ── tests ──
+
+// Bar: `KVCache.appendSpans` matches per-lane `update` / `updateSliding` bit-for-bit across affine 8-bit, 4-bit, dense, and sliding rings.
+test "KVCache.appendSpans matches per-lane update bit-for-bit across affine 4/8-bit, dense and sliding rings" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const ops = @import("../../mlx/ops.zig");
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+
+    const makeBf16 = struct {
+        fn run(gr: *ops.Graph, shape: []const c_int, seed: u64) !ops.Array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(buf);
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rng = prng.random();
+            for (buf) |*x| x.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+            return gr.astype(try gr.fromSlice(f32, buf, shape), .bfloat16);
+        }
+    }.run;
+
+    const kv_heads: c_int = 8;
+    const hd: c_int = 128;
+    const schemes = [_]KVQuantConfig{ KVQuantConfig.affine(8), KVQuantConfig.affine(4), KVQuantConfig.dense };
+    const starts = [_]u32{ 0, 5, 8, 12 };
+    const lens = [_]u32{ 3, 2, 4, 1 };
+    const total_t: c_int = 16;
+
+    for (schemes, 0..) |scheme, si| {
+        for ([_]bool{ false, true }) |sliding| {
+            const win: u32 = if (sliding) 16 else 0;
+            const ring: u32 = if (sliding) 32 else 0;
+            var got_c: [4]KVCache = undefined;
+            var ref_c: [4]KVCache = undefined;
+            var got_ptrs: [4]*KVCache = undefined;
+            var built: usize = 0;
+            defer for (0..built) |i| {
+                got_c[i].deinit();
+                ref_c[i].deinit();
+            };
+            for (0..4) |i| {
+                got_c[i] = try KVCache.initWithConfig(testing.allocator, 1, scheme);
+                ref_c[i] = try KVCache.initWithConfig(testing.allocator, 1, scheme);
+                got_ptrs[i] = &got_c[i];
+                built = i + 1;
+                const init_len: c_int = @intCast(20 + i * 7);
+                const k0 = try makeBf16(&g, &.{ 1, kv_heads, init_len, hd }, 0x9900 + si * 50 + i * 2);
+                const v0 = try makeBf16(&g, &.{ 1, kv_heads, init_len, hd }, 0x9901 + si * 50 + i * 2);
+                var dv1 = if (sliding) try got_c[i].updateSliding(0, k0, v0, s, 0, win, ring) else try got_c[i].update(0, k0, v0, s, 0);
+                dv1.deinit();
+                var dv2 = if (sliding) try ref_c[i].updateSliding(0, k0, v0, s, 0, win, ring) else try ref_c[i].update(0, k0, v0, s, 0);
+                dv2.deinit();
+            }
+
+            const k_all = try makeBf16(&g, &.{ 1, kv_heads, total_t, hd }, 0xaa00 + si);
+            const v_all = try makeBf16(&g, &.{ 1, kv_heads, total_t, hd }, 0xaa01 + si);
+
+            try KVCache.appendSpans(k_all, v_all, &got_ptrs, &starts, &lens, 0, win, ring, s);
+            for (0..4) |i| {
+                const a: c_int = @intCast(starts[i]);
+                const b: c_int = @intCast(starts[i] + lens[i]);
+                const ks = try g.sliceAxis(k_all, 2, a, b);
+                const vs = try g.sliceAxis(v_all, 2, a, b);
+                var dv = if (sliding) try ref_c[i].updateSliding(0, ks, vs, s, 0, win, ring) else try ref_c[i].update(0, ks, vs, s, 0);
+                dv.deinit();
+            }
+
+            for (0..4) |i| {
+                try testing.expectEqual(ref_c[i].entries[0].offset, got_c[i].entries[0].offset);
+                try testing.expectEqual(ref_c[i].entries[0].base, got_c[i].entries[0].base);
+                var gdv = try got_c[i].denseView(0, s);
+                defer gdv.deinit();
+                var rdv = try ref_c[i].denseView(0, s);
+                defer rdv.deinit();
+                const gk = try g.astype(gdv.k, .float32);
+                const rk = try g.astype(rdv.k, .float32);
+                const gv = try g.astype(gdv.v, .float32);
+                const rv = try g.astype(rdv.v, .float32);
+                try ops.evalMany(&.{ gk, rk, gv, rv });
+                const n_el = mlx.mlx_array_size(rk);
+                try testing.expectEqual(n_el, mlx.mlx_array_size(gk));
+                const gkd = mlx.mlx_array_data_float32(gk).?;
+                const rkd = mlx.mlx_array_data_float32(rk).?;
+                const gvd = mlx.mlx_array_data_float32(gv).?;
+                const rvd = mlx.mlx_array_data_float32(rv).?;
+                for (0..n_el) |j| {
+                    try testing.expectEqual(rkd[j], gkd[j]);
+                    try testing.expectEqual(rvd[j], gvd[j]);
+                }
+            }
+        }
+    }
 }

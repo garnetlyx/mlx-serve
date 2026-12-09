@@ -11,7 +11,9 @@ pub const ToolCall = struct {
 
 /// Raw image pixel data for vision encoder (float32, CHW format).
 pub const ImageData = struct {
-    pixels: []const u8, // Gemma: CHW float32 [3*H*W*4]. Qwen: merge-order patches [N*1536*4].
+    /// Gemma: CHW float32 [3*H*W*4]. Qwen: merge-order patches [N*1536*4]. A plugin (`.plugin_rgb`): RGB8 [H*W*3],
+    /// then RGBA8 [H*W*4] when the image has transparency.
+    pixels: []const u8,
     width: u32,
     height: u32,
     // Qwen3-VL only: full patch grid (h=resized_H/patch, w=resized_W/patch). 0 ⇒
@@ -40,7 +42,7 @@ pub const VisionPreproc = struct {
     /// `gemma_budget` (Gemma 4's own processor, as EmbeddingGemma 2 uses it: a CHW image of any
     /// aspect ratio sized to `max_tokens` soft tokens), or one of the patch-grid towers
     /// (each with its own resize + patch order).
-    mode: enum { gemma, qwen, muse, lfm2, glm, minicpm, gemma_budget, radio, dsv41, plugin, plugin_rgb } = .gemma,
+    mode: enum { gemma, qwen, muse, lfm2, glm, minicpm, gemma_budget, radio, dsv41, plugin_rgb } = .gemma,
     patch: u32 = 16,
     tps: u32 = 2,
     merge: u32 = 2,
@@ -64,8 +66,6 @@ pub const VisionPreproc = struct {
     max_frames: u32 = 0,
     /// dsv41: an image wider than this many heights is stretched into the capped canvas (0 = no cap).
     max_wh_ratio: u32 = 0,
-    /// plugin: the served outside plugin (`plugin_config.Binding`) whose media hooks prepare the image.
-    plugin: ?*anyopaque = null,
 };
 
 /// Raw mono 16 kHz audio samples for the Gemma 4 12B unified audio embedder.
@@ -168,6 +168,8 @@ pub const ChatConfig = struct {
     /// A template that reads `content` as a STRING (DeepSeek-V4.1): each attached image becomes this
     /// atom, joined to the text by blank lines, the way the release's encoder renders image blocks.
     image_placeholder: ?[]const u8 = null,
+    /// `ModelConfig.mediaPlaceholderIds`: only an attached item renders one, so in any turn's text they are text.
+    media_ids: [3]u32 = @splat(0),
 
     pub fn deinit(self: *ChatConfig) void {
         self.allocator.free(self.chat_template);

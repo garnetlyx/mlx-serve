@@ -109,7 +109,7 @@ enum AgentConfigs {
             "mlx": {
               "baseUrl": "\(baseURL)/v1",
               "api": "openai-completions",
-              "apiKey": "\(apiKey)",
+              "apiKey": \(quoted(piLiteral(apiKey))),
               "compat": {
                 "supportsDeveloperRole": false,
                 "supportsReasoningEffort": true,
@@ -173,7 +173,7 @@ enum AgentConfigs {
         """
         // written by mlx-serve — live model list for the `mlx` provider.
         // Regenerated at each launch; edits here are overwritten.
-        const API_KEY = "\(apiKey)";
+        const API_KEY = \(quoted(apiKey));
         const FALLBACK_BUDGET = { context: \(AgentBudget.fallback.context), output: \(AgentBudget.fallback.output) };
         const COMPAT = {
           supportsDeveloperRole: false,
@@ -227,7 +227,7 @@ enum AgentConfigs {
           pi.registerProvider("mlx", {
             name: "MLX Serve (local)",
             baseUrl: "\(baseURL)/v1",
-            apiKey: API_KEY,
+            apiKey: \(quoted(piLiteral(apiKey))),
             api: "openai-completions",
             models,
             refreshModels: async () => {
@@ -247,20 +247,18 @@ enum AgentConfigs {
     /// custom providers, so the FULL chat-capable list is baked here — its
     /// in-session /models picker shows exactly these entries, each with its
     /// own limits (never the loaded model's budget stamped on everything).
-    /// `pinModel` writes a top-level `"model"` — opencode 2's TUI has no
-    /// `--model` flag, so the config is the only place to select one.
-    /// `limit.output` is the room opencode keeps free before compacting (it
-    /// never sends max_tokens), so it carries the reserve, not the response
-    /// cap. `compaction` (opencode2) scales its global buffer/keep to the
-    /// pinned model's window: the defaults compact a 24k window before its
-    /// first reply.
+    /// The top-level `"model"` is the only way to select one: opencode has no
+    /// root `--model` flag. `limit.output` is the room opencode keeps free
+    /// before compacting (it never sends max_tokens), so it carries the
+    /// reserve, not the response cap; `compaction` scales its global
+    /// buffer/keep to the model's window: the defaults compact a 24k window
+    /// before its first reply.
     /// opencode sends `reasoning_effort` only when the model declares it;
     /// without it every turn ran thinking-off. Variants are its effort picker.
     static let opencodeReasoning = #""options": { "reasoningEffort": "medium" }, "variants": { "none": { "reasoningEffort": "none" }, "low": { "reasoningEffort": "low" }, "medium": { "reasoningEffort": "medium" }, "high": { "reasoningEffort": "high" } }"#
 
     static func opencodeJSON(baseURL: String, defaultModel: String,
-                             entries: [AgentModelEntry], pinModel: Bool = false,
-                             compaction: Bool = false) -> String {
+                             entries: [AgentModelEntry], apiKey: String = "") -> String {
         var list = entries
         if !list.contains(where: { $0.id == defaultModel }) {
             list.insert(AgentModelEntry(id: defaultModel, budget: AgentBudget.fallback,
@@ -272,21 +270,19 @@ enum AgentConfigs {
                 + "\"limit\": { \"context\": \(e.budget.context), \"output\": \(e.budget.compactionReserve) }, "
                 + opencodeReasoning + " }"
         }.joined(separator: ",\n        ")
-        let pinned = pinModel ? "\n  \"model\": \"mlx/\(defaultModel)\"," : ""
-        var compactionBlock = ""
-        if compaction {
-            let reserve = (list.first { $0.id == defaultModel }?.budget ?? AgentBudget.fallback).compactionReserve
-            compactionBlock = "\n  \"compaction\": { \"buffer\": \(reserve), \"keep\": { \"tokens\": \(min(15000, reserve)) } },"
-        }
+        let key = apiKey.isEmpty ? "" : ", \"apiKey\": \(quoted(apiKey))"
+        let reserve = (list.first { $0.id == defaultModel }?.budget ?? AgentBudget.fallback).compactionReserve
         return """
         {
-          "$schema": "https://opencode.ai/config.json",\(pinned)\(compactionBlock)
+          "$schema": "https://opencode.ai/config.json",
+          "model": "mlx/\(defaultModel)",
+          "compaction": { "buffer": \(reserve), "keep": { "tokens": \(min(15000, reserve)) } },
           "skills": { "paths": ["~/.mlx-serve/skills/\(AgentSkills.name)"] },
           "provider": {
             "mlx": {
               "npm": "@ai-sdk/openai-compatible",
               "name": "MLX Serve (local)",
-              "options": { "baseURL": "\(baseURL)/v1" },
+              "options": { "baseURL": "\(baseURL)/v1"\(key) },
               "models": {
                 \(models)
               }
@@ -298,15 +294,10 @@ enum AgentConfigs {
 
     /// Single-model convenience — the MAS instructions panel's shape (a user
     /// typing a config by hand gets the minimal one).
-    static func opencodeJSON(baseURL: String, model: String, budget: AgentBudget.Budget) -> String {
+    static func opencodeJSON(baseURL: String, model: String, budget: AgentBudget.Budget,
+                             apiKey: String = "") -> String {
         opencodeJSON(baseURL: baseURL, defaultModel: model,
-                     entries: [AgentModelEntry(id: model, budget: budget, vision: false)])
-    }
-
-    static func isLoopbackBaseURL(_ url: String) -> Bool {
-        guard let parsed = URL(string: url), let host = parsed.host else { return false }
-        if host == "localhost" || host == "::1" { return true }
-        return host.hasPrefix("127.")
+                     entries: [AgentModelEntry(id: model, budget: budget, vision: false)], apiKey: apiKey)
     }
 
     /// pi `settings.json`: compaction numbers scaled to the window, everything
@@ -324,62 +315,6 @@ enum AgentConfigs {
         guard let out = try? JSONSerialization.data(withJSONObject: obj),
               let s = String(data: out, encoding: .utf8) else { return "{}" }
         return s.replacingOccurrences(of: "\\/", with: "/")
-    }
-
-    static func opencode2CliJSON(existing: String, baseURL: String, apiKey: String? = nil) -> String {
-        let data = Data(existing.utf8)
-        var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
-        var plugins: [[String: Any]] = []
-        if let raw = obj["plugins"] as? [Any] {
-            plugins = raw.compactMap { $0 as? [String: Any] }
-        }
-        plugins.removeAll { p in
-            let pkg = p["package"] as? String ?? ""
-            return pkg == "./plugins/mlx-serve" || pkg == "mlx-serve" || pkg.hasSuffix("/mlx-serve")
-        }
-        let trimmed = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
-        var options: [String: Any] = ["metricsUrl": trimmed + "/metrics.json"]
-        let token: String?
-        if let k = apiKey, !k.isEmpty { token = k }
-        else if !isLoopbackBaseURL(baseURL) { token = "mlx-serve" }
-        else { token = nil }
-        if let token { options["metricsToken"] = token }
-        plugins.append(["package": "./plugins/mlx-serve", "options": options])
-        obj["plugins"] = plugins
-        guard let out = try? JSONSerialization.data(withJSONObject: obj),
-              let s = String(data: out, encoding: .utf8) else { return "{}" }
-        return s.replacingOccurrences(of: "\\/", with: "/")
-    }
-
-    static func opencode2PluginSourceDir() -> URL? {
-        let repo = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("lib/opencode2-mlx-serve")
-        let candidates = [
-            Bundle.main.resourceURL?.appendingPathComponent("opencode2-mlx-serve"),
-            repo,
-        ]
-        return candidates.compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    static func copyOpencode2Plugin(to dest: String) {
-        guard let src = opencode2PluginSourceDir() else { return }
-        let fm = FileManager.default
-        try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)
-        guard let names = try? fm.contentsOfDirectory(atPath: src.path) else { return }
-        for name in names {
-            if name.hasSuffix(".test.ts") { continue }
-            let keep = name.hasSuffix(".ts") || name == "tui.tsx" || name == "package.json" || name == "LICENSE"
-            if !keep { continue }
-            let from = (src.path as NSString).appendingPathComponent(name)
-            let to = (dest as NSString).appendingPathComponent(name)
-            try? fm.removeItem(atPath: to)
-            try? fm.copyItem(atPath: from, toPath: to)
-        }
     }
 
     /// oh-my-pi (omp) `models.yml` — written to the dedicated
@@ -401,7 +336,7 @@ enum AgentConfigs {
     /// the word onto the model's own vocabulary. Twin of launch.zig `ompModelsYml`.
     static func ompModelsYML(baseURL: String, defaultModel: String,
                              entries: [AgentModelEntry],
-                             apiKey: String = "mlx-serve") -> String {
+                             keyed: Bool = false) -> String {
         var list = entries
         if !list.contains(where: { $0.id == defaultModel }) {
             list.insert(AgentModelEntry(id: defaultModel, budget: AgentBudget.fallback,
@@ -432,7 +367,7 @@ enum AgentConfigs {
           mlx:
             baseUrl: \(baseURL)/v1
             api: openai-completions
-            apiKey: \(apiKey)
+            apiKey: \(keyed ? keyEnv : "mlx-serve")
             compat:
               supportsDeveloperRole: false
               supportsReasoningEffort: true
@@ -446,23 +381,47 @@ enum AgentConfigs {
 
     /// Single-model convenience — the MAS instructions panel's shape.
     static func ompModelsYML(baseURL: String, model: String,
-                             budget: AgentBudget.Budget) -> String {
+                             budget: AgentBudget.Budget, keyed: Bool = false) -> String {
         ompModelsYML(baseURL: baseURL, defaultModel: model,
-                     entries: [AgentModelEntry(id: model, budget: budget, vision: false)])
+                     entries: [AgentModelEntry(id: model, budget: budget, vision: false)], keyed: keyed)
     }
 
     /// A model-derived arg, quoted only when needed so plain ids keep the exact
     /// script bytes (twin of launch.zig `appendModelArg`).
     static func shellArg(_ s: String) -> String {
+        isPlain(s) ? s : CLIInstaller.shellQuote(s)
+    }
+
+    private static func isPlain(_ s: String) -> Bool {
         let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_/+:@=")
-        return !s.isEmpty && s.unicodeScalars.allSatisfy(safe.contains) ? s : CLIInstaller.shellQuote(s)
+        return !s.isEmpty && s.unicodeScalars.allSatisfy(safe.contains)
+    }
+
+    /// The env var a keyed launch exports the server's key in, for agents that read it by name (codex, omp).
+    static let keyEnv = "MLX_SERVE_API_KEY"
+
+    /// The line a keyed launch script starts with; empty without a key.
+    static func keyExport(_ key: String) -> String {
+        key.isEmpty ? "" : "export \(keyEnv)=\(shellArg(key))\n"
+    }
+
+    /// A JSON string literal, which is also a valid JS string, TOML basic string and YAML double-quoted scalar.
+    static func quoted(_ s: String) -> String {
+        let data = try? JSONSerialization.data(withJSONObject: s, options: [.fragmentsAllowed, .withoutEscapingSlashes])
+        return data.flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
+    }
+
+    /// pi reads a key as a template: a leading `!` runs a command and `$NAME` reads the env; `$$` and `$!` escape them.
+    static func piLiteral(_ key: String) -> String {
+        let s = key.replacingOccurrences(of: "$", with: "$$")
+        return s.hasPrefix("!") ? "$" + s : s
     }
 
     /// codex launch-line overrides, merged over the user's own config.toml so
     /// nothing is written into their Codex home. Responses wire API only;
-    /// keyless (no `env_key`). Twin of launch.zig `codexConfigOverrides`.
+    /// keyless unless `keyed` (then `env_key` names `keyEnv`). Twin of launch.zig `codexConfigOverrides`.
     static func codexConfigArgs(baseURL: String, model: String,
-                                budget: AgentBudget.Budget) -> String {
+                                budget: AgentBudget.Budget, keyed: Bool = false) -> String {
         func opt(_ key: String, _ value: String) -> String {
             let toml = value.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")
@@ -473,6 +432,7 @@ enum AgentConfigs {
         args += [opt("model_providers.mlx.name", "MLX Serve (local)"),
                  opt("model_providers.mlx.base_url", "\(baseURL)/v1"),
                  opt("model_providers.mlx.wire_api", "responses")]
+        if keyed { args.append(opt("model_providers.mlx.env_key", keyEnv)) }
         return args.joined(separator: " ")
     }
 
@@ -597,7 +557,7 @@ enum AgentConfigs {
     /// server's default model, so they are pinned to the launched one. The
     /// served model is force-included. Twin of Zig `launch.grokConfigToml`.
     static func grokConfigTOML(baseURL: String, model: String, budget: AgentBudget.Budget,
-                               entries: [AgentModelEntry]) -> String {
+                               entries: [AgentModelEntry], apiKey: String = "mlx-serve") -> String {
         var list = entries
         if !list.contains(where: { $0.id == model }) {
             list.insert(AgentModelEntry(id: model, budget: budget, vision: false), at: 0)
@@ -609,7 +569,7 @@ enum AgentConfigs {
             model = "\(e.id)"
             base_url = "\(baseURL)/v1"
             name = "\(e.id) (mlx-serve)"
-            api_key = "mlx-serve"
+            api_key = \(quoted(apiKey))
             context_window = \(e.budget.context)
             max_completion_tokens = \(e.budget.output)
             supports_reasoning_effort = true
@@ -633,7 +593,7 @@ enum AgentConfigs {
     /// one rule per chat model so ZCode never guesses limits from the id.
     /// The served model is force-included.
     static func zcodeProviderJSON(baseURL: String, model: String, budget: AgentBudget.Budget,
-                                  entries: [AgentModelEntry]) -> String {
+                                  entries: [AgentModelEntry], apiKey: String = "mlx-serve") -> String {
         var list = entries
         if !list.contains(where: { $0.id == model }) {
             list.insert(AgentModelEntry(id: model, budget: budget, vision: false), at: 0)
@@ -664,7 +624,7 @@ enum AgentConfigs {
             "providerConfigRules": ["providerRules": [[
                 "providerId": "mlx", "providerName": "mlx-serve", "enabled": true,
                 "config": ["group": "standard-personal",
-                           "access": ["type": "api-key", "apiKey": "mlx-serve"],
+                           "access": ["type": "api-key", "apiKey": apiKey],
                            "api": ["type": "openai-chat-completions", "baseUrl": "\(baseURL)/v1"],
                            "personalModelIds": list.map(\.id)],
             ]]],
@@ -691,8 +651,13 @@ enum AgentConfigs {
         # written by mlx-serve — OPENAI_BASE_URL marks a provider as configured,
         # which is what keeps the first-run setup wizard out of the session.
         OPENAI_BASE_URL=\(baseURL)/v1
-        OPENAI_API_KEY=\(apiKey)
+        OPENAI_API_KEY=\(dotenvValue(apiKey))
         """
+    }
+
+    /// python-dotenv expands `${VAR}` unless the value is single-quoted, and a single-quoted value cannot hold `'`.
+    static func dotenvValue(_ s: String) -> String {
+        isPlain(s) ? s : s.contains("'") ? quoted(s) : "'\(s)'"
     }
 
     /// hermes `config.yaml` — mirrors EXACTLY what `hermes setup`'s
@@ -720,12 +685,12 @@ enum AgentConfigs {
           default: "\(model)"
           provider: custom
           base_url: "\(baseURL)/v1"
-          api_key: "\(apiKey)"
+          api_key: \(quoted(apiKey))
           api_mode: chat_completions
         custom_providers:
           - name: mlx-serve
             base_url: "\(baseURL)/v1"
-            api_key: "\(apiKey)"
+            api_key: \(quoted(apiKey))
             model: "\(model)"
             api_mode: chat_completions
             models:
@@ -735,7 +700,8 @@ enum AgentConfigs {
 
     /// Env exports for the Claude Code launch script (no trailing newline).
     /// Twin of Zig `launch.scriptFor(.claude, …)` — change both together.
-    static func claudeCodeExports(baseURL: String, model: String, budget: AgentBudget.Budget) -> String {
+    static func claudeCodeExports(baseURL: String, model: String, budget: AgentBudget.Budget,
+                                  apiKey: String = "mlx-serve") -> String {
         // A model outside Claude Code's own catalog is assumed to hold 200k and
         // auto-compacted there; CLAUDE_CODE_MAX_CONTEXT_TOKENS is the documented
         // override. Declared VERBATIM like every other agent's context field —
@@ -745,7 +711,7 @@ enum AgentConfigs {
         return """
         export ANTHROPIC_BASE_URL='\(baseURL)'
         export ANTHROPIC_API_KEY=
-        export ANTHROPIC_AUTH_TOKEN=mlx-serve
+        export ANTHROPIC_AUTH_TOKEN=\(shellArg(apiKey))
         export CLAUDE_CODE_ATTRIBUTION_HEADER=0
         export ANTHROPIC_DEFAULT_OPUS_MODEL=\(model)
         export ANTHROPIC_DEFAULT_SONNET_MODEL=\(model)

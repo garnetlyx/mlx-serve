@@ -33,7 +33,10 @@ pub fn slotFailure(slot: *Stream) anyerror {
         return error.PrefillDoesNotFit;
     }
     if (slot.errorNameIs("PromptLogprobsUnavailable")) return error.PromptLogprobsUnavailable;
-    if (slot.errorNameIs("ContextExceeded")) return error.ContextExceeded;
+    if (slot.errorNameIs("PromptPastServedContext")) {
+        context_refusal = if (slot.refused_bill) |b| .{ .tokens = b[0], .ctx = b[1] } else .{ .tokens = slot.prompt_len, .ctx = 0 };
+        return error.PromptPastServedContext;
+    }
     if (slot.errorIsMemory()) return error.GenerationOutOfMemory;
     if (slot.errorNameIs("DistWorkerLeft")) return error.DistWorkerLeft;
     return error.GenerationFailed;
@@ -61,6 +64,8 @@ const PREFILL_NOFIT_MSG = "This prompt does not fit in GPU memory even after fre
 /// The figures of the `PrefillDoesNotFit` this connection thread last drained, read once by
 /// `mapGenerationError`: the error name alone cannot carry them past `slotFailure`.
 threadlocal var prefill_refusal: ?struct { tokens: usize, needed: u64, available: u64 } = null;
+/// The figures of the `PromptPastServedContext` this connection thread last drained (a runtime's own refusal).
+threadlocal var context_refusal: struct { tokens: usize, ctx: usize } = .{ .tokens = 0, .ctx = 0 };
 
 /// `PREFILL_NOFIT_MSG` with the figures the refusal compared, worded like the guard's 400 so a client
 /// reads both refusals the same way. The bare message when no figures were drained.
@@ -100,13 +105,6 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .openai_type = "invalid_request_error",
             .anthropic_type = "invalid_request_error",
             .message = "the rendered image placeholders do not match the attached images",
-        },
-        error.ContextExceeded => .{
-            .status_line = "400 Bad Request",
-            .code = 400,
-            .openai_type = "invalid_request_error",
-            .anthropic_type = "invalid_request_error",
-            .message = "The expanded image prompt exceeds the model's maximum context length; reduce the images or prompt, or increase the configured context.",
         },
         // The MLX working-set latch (#353): a memory 503.
         error.GenerationOutOfMemory, error.OutOfMemory => .{
@@ -154,6 +152,21 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .openai_type = "server_error",
             .anthropic_type = "overloaded_error",
             .message = "the cluster's worker Mac left during this request; the server restarts to pair again",
+        },
+        error.Shutdown => .{
+            .status_line = "503 Service Unavailable",
+            .code = 503,
+            .openai_type = "server_error",
+            .anthropic_type = "overloaded_error",
+            .message = "Server is shutting down",
+        },
+        // A runtime refused a prompt past what it serves: the same 400 as the host's own overflow check.
+        error.PromptPastServedContext => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = contextOverflowMessage(buf, context_refusal.tokens, context_refusal.ctx),
         },
         error.GenerationFailed => .{
             .status_line = "500 Internal Server Error",
@@ -264,48 +277,54 @@ pub fn sendGenerationError(allocator: std.mem.Allocator, stream: *Conn, err: any
     }
 }
 
-/// Extract a JSON field's raw value from a JSON body string.
+/// Extract a top-level JSON field's raw value from a JSON object body.
 /// Returns the raw substring for the field value (e.g., the array or object).
 pub fn extractJsonField(body: []const u8, field: []const u8) ?[]const u8 {
-    // Search for "field": or "field" :
+    var level: usize = 0;
     var pos: usize = 0;
-    while (pos < body.len) {
-        const quote_pos = std.mem.indexOf(u8, body[pos..], "\"") orelse return null;
-        const key_start = pos + quote_pos + 1;
-        if (key_start + field.len >= body.len) return null;
-
-        if (std.mem.eql(u8, body[key_start .. key_start + field.len], field) and
-            body[key_start + field.len] == '"')
-        {
-            // Found the key, skip to colon
-            var i = key_start + field.len + 1;
-            while (i < body.len and (body[i] == ' ' or body[i] == ':' or body[i] == '\n' or body[i] == '\r' or body[i] == '\t')) {
-                i += 1;
-            }
-            if (i >= body.len) return null;
-
-            // Now extract the value - find matching bracket/brace
-            const start = i;
-            const open = body[start];
-            const close: u8 = if (open == '[') ']' else if (open == '{') '}' else return null;
-            var depth: usize = 1;
-            var j = start + 1;
-            var in_string = false;
-            while (j < body.len and depth > 0) {
-                if (body[j] == '\\' and in_string) {
-                    j += 1; // skip escaped char
-                } else if (body[j] == '"') {
-                    in_string = !in_string;
-                } else if (!in_string) {
-                    if (body[j] == open) depth += 1;
-                    if (body[j] == close) depth -= 1;
-                }
-                j += 1;
-            }
-            if (depth == 0) return body[start..j];
-            return null;
+    while (pos < body.len) : (pos += 1) {
+        switch (body[pos]) {
+            '{', '[' => level += 1,
+            '}', ']' => level -|= 1,
+            else => {},
         }
-        pos = key_start;
+        if (body[pos] != '"') continue;
+        const key_start = pos + 1;
+        var key_end = key_start;
+        while (key_end < body.len and body[key_end] != '"') : (key_end += 1) {
+            if (body[key_end] == '\\') key_end += 1;
+        }
+        if (key_end >= body.len) return null;
+        pos = key_end;
+        if (level != 1 or !std.mem.eql(u8, body[key_start..key_end], field)) continue;
+
+        var i = key_end + 1;
+        while (i < body.len and (body[i] == ' ' or body[i] == '\n' or body[i] == '\r' or body[i] == '\t')) i += 1;
+        if (i >= body.len or body[i] != ':') continue;
+        i += 1;
+        while (i < body.len and (body[i] == ' ' or body[i] == '\n' or body[i] == '\r' or body[i] == '\t')) i += 1;
+        if (i >= body.len) return null;
+
+        // Now extract the value - find matching bracket/brace
+        const start = i;
+        const open = body[start];
+        const close: u8 = if (open == '[') ']' else if (open == '{') '}' else return null;
+        var depth: usize = 1;
+        var j = start + 1;
+        var in_string = false;
+        while (j < body.len and depth > 0) {
+            if (body[j] == '\\' and in_string) {
+                j += 1; // skip escaped char
+            } else if (body[j] == '"') {
+                in_string = !in_string;
+            } else if (!in_string) {
+                if (body[j] == open) depth += 1;
+                if (body[j] == close) depth -= 1;
+            }
+            j += 1;
+        }
+        if (depth == 0) return body[start..j];
+        return null;
     }
     return null;
 }
@@ -415,13 +434,17 @@ pub fn countRejected() void {
     if (http_server.g_metrics) |m| m.recordRejected();
 }
 
+/// The 400 for a prompt longer than the model's served context; the app parses the leading sentence.
 pub fn contextOverflowMessage(buf: []u8, prompt_tokens: usize, ctx: usize) []const u8 {
     return std.fmt.bufPrint(
         buf,
-        "Prompt exceeds maximum context length: {d} tokens requested, {d} available",
+        "Prompt exceeds maximum context length: {d} tokens requested, {d} available (the model's served context; change it with --ctx-size / --memory-preset)",
         .{ prompt_tokens, ctx },
     ) catch "Prompt exceeds maximum context length";
 }
+
+/// What `contextOverflowMessage` writes into.
+pub const OverflowBuf = [256]u8;
 
 pub fn sendErrorResponse(allocator: std.mem.Allocator, stream: *Conn, status: []const u8, err_type: []const u8, message: []const u8, code: ?u32) !void {
     return sendErrorResponseWithReason(allocator, stream, status, err_type, message, code, null);
@@ -483,6 +506,28 @@ test "extractJsonField handles escaped quotes in strings" {
     try testing.expect(std.mem.endsWith(u8, result, "]"));
 }
 
+test "extractJsonField takes the top-level key, not a nested key or string of the same name" {
+    const tools =
+        \\[{"type":"function","function":{"name":"f"}}]
+    ;
+    const nested_key =
+        \\{"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"tools":{"type":"array"}}}}},"tools":
+    ++ tools ++ "}";
+    const string_value =
+        \\{"messages":[{"role":"user","content":"tools"}],"tools":
+    ++ tools ++ "}";
+    const top_level_null =
+        \\{"messages":[{"role":"user","content":"hi","x":{"tools":[1]}}],"tools":null}
+    ;
+    const from_nested = extractJsonField(nested_key, "tools");
+    try testing.expect(from_nested != null);
+    try testing.expectEqualStrings(tools, from_nested.?);
+    const from_string = extractJsonField(string_value, "tools");
+    try testing.expect(from_string != null);
+    try testing.expectEqualStrings(tools, from_string.?);
+    try testing.expect(extractJsonField(top_level_null, "tools") == null);
+}
+
 test "the out-of-memory 503 names the cap's flag and never blames concurrency" {
     // #126: an idle server with zero models loaded and 21 MB RSS answered
     // "retry after current requests complete", which is unactionable advice
@@ -514,17 +559,20 @@ test "PrefillDoesNotFit quotes the figures the inference thread refused on, once
     try t.expectEqualStrings(PREFILL_NOFIT_MSG, mapGenerationError(error.PrefillDoesNotFit, &buf).message);
 }
 
-test "engine image transport expanded context failure is a named 400" {
+test "engine image transport expanded context failure is a named 400 with figures" {
     const slot = try Stream.create(testing.allocator, testing.io);
     defer slot.release();
-    slot.markError("ContextExceeded");
-    try testing.expectEqual(error.ContextExceeded, slotFailure(slot));
+    slot.prompt_len = 12447;
+    slot.markError("PromptPastServedContext");
+    slot.refused_bill = .{ 12500, 4096 };
+    try testing.expectEqual(error.PromptPastServedContext, slotFailure(slot));
     var buf: [320]u8 = undefined;
-    const w = mapGenerationError(err_name.toError("ContextExceeded"), &buf);
+    const w = mapGenerationError(err_name.toError("PromptPastServedContext"), &buf);
     try testing.expectEqual(@as(u32, 400), w.code);
     try testing.expectEqualStrings("invalid_request_error", w.openai_type);
     try testing.expectEqualStrings("invalid_request_error", w.anthropic_type);
-    try testing.expect(std.mem.indexOf(u8, w.message, "expanded image prompt") != null);
+    // The engine's figures, not the prompt length the host counted before image expansion.
+    try testing.expect(std.mem.indexOf(u8, w.message, "12500 tokens requested, 4096 available") != null);
 }
 
 test "mapGenerationError: after a lost GPU context any failure is the named 503" {
@@ -622,13 +670,13 @@ test "a streaming fault answers with the SAME mapped error a non-streaming one d
 
 test "contextOverflowMessage: the 400 names both counts so a client can act on it" {
     const t = std.testing;
-    var buf: [160]u8 = undefined;
+    var buf: OverflowBuf = undefined;
 
     // The counts ARE the feature: without them a client can only say "too
     // long", and our own app can't offer "raise the context to N" — which is
     // the one action that fixes it.
     const msg = contextOverflowMessage(&buf, 4108, 4096);
-    try t.expectEqualStrings("Prompt exceeds maximum context length: 4108 tokens requested, 4096 available", msg);
+    try t.expectEqualStrings("Prompt exceeds maximum context length: 4108 tokens requested, 4096 available (the model's served context; change it with --ctx-size / --memory-preset)", msg);
 
     // Legacy prefix preserved verbatim — APIError.looksLikeContextOverflow and
     // every third-party client key on this exact phrase.
@@ -637,6 +685,16 @@ test "contextOverflowMessage: the 400 names both counts so a client can act on i
     // No quotes or control bytes, so the message is safe to drop into a JSON
     // error body without escaping (the appendJsonString class).
     for (msg) |c| try t.expect(c >= 0x20 and c != '"' and c != '\\');
+}
+
+test "a runtime's refusal past its served context is the overflow 400 with both numbers, not a 500" {
+    const t = std.testing;
+    var buf: [320]u8 = undefined;
+    context_refusal = .{ .tokens = 300_000, .ctx = 262_144 };
+    const w = mapGenerationError(error.PromptPastServedContext, &buf);
+    try t.expectEqual(@as(u32, 400), w.code);
+    try t.expect(std.mem.startsWith(u8, w.message, "Prompt exceeds maximum context length: 300000 tokens requested, 262144 available"));
+    try t.expect(std.mem.indexOf(u8, w.message, "--ctx-size / --memory-preset") != null);
 }
 
 test "contextOverflowMessage: a buffer too small falls back rather than sending nothing" {
@@ -744,4 +802,16 @@ test "generation out of memory does not carry a refusal reason" {
     const openai = try buildOpenAiStreamError(a, w);
     defer a.free(openai);
     try t.expect(std.mem.indexOf(u8, openai, "\"reason\"") == null);
+}
+
+test "shutdown maps to a 503 anthropic overloaded_error" {
+    const t = std.testing;
+    var buf: [320]u8 = undefined;
+    const w = mapGenerationError(error.Shutdown, &buf);
+    try t.expectEqual(@as(u32, 503), w.code);
+    try t.expectEqualStrings("overloaded_error", w.anthropic_type);
+
+    const body = try buildAnthropicStreamError(t.allocator, w);
+    defer t.allocator.free(body);
+    try t.expectEqualStrings("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Server is shutting down\"}}", body);
 }

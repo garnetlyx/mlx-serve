@@ -19,7 +19,6 @@ final class CLILauncher: ObservableObject {
         .pi,
         .omp,
         .opencode,
-        .opencode2,
         .codex,
         .hermes,
         .aider,
@@ -38,9 +37,10 @@ final class CLILauncher: ObservableObject {
         detected + [.shell]
     }
 
-    /// A terminal row's host CLI, by the id it was started with.
+    /// A terminal row's host CLI, by the id it was started with (rows saved as `opencode2` are OpenCode's).
     nonisolated static func cli(id: String?) -> LauncherCLI? {
-        offered(detected: candidates).first { $0.id == id }
+        let id = id == "opencode2" ? "opencode" : id
+        return offered(detected: candidates).first { $0.id == id }
     }
 
     init() {
@@ -125,141 +125,34 @@ final class CLILauncher: ObservableObject {
         return result
     }
 
-    /// Run one command through the SAME login+interactive zsh the real launch
-    /// execs through, so PATH resolution (nvm, Homebrew) is identical for
-    /// detection and launch. stdout and stderr merge into one pipe, like `2>&1`.
-    nonisolated private static func runLoginShell(_ cmd: String) -> (ok: Bool, out: String)? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        proc.arguments = ["-i", "-l", "-c", cmd]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = pipe
-        var ok = false
-        var out = ""
-        do {
-            try proc.run()
-            // Read before waiting: a full pipe would deadlock the child.
-            // Cap the capture like the Zig twin's stdout_limit.
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            ok = proc.terminationStatus == 0
-            out = String(data: data.prefix(64 * 1024), encoding: .utf8) ?? ""
-        } catch { return nil }
-        return (ok, out)
-    }
-
-    /// Use the launch shell's PATH; a canonical v2 success needs no legacy probe.
-    nonisolated static func probeOpenCode(forcedV2: Bool) -> OpenCodeDetection {
-        let probe: OpenCodeProbe
-        if let run = runLoginShell(versionProbeCmd) {
-            probe = classifyOpenCodeProbe(run.out, shellOK: run.ok)
-        } else {
-            probe = .shellUnrunnable
-        }
-        var legacy: Bool?
-        if forcedV2 {
-            if case .ok(let version) = probe, version.generation == .v2 {
-                return OpenCodeDetection(probe: probe, legacyOpencode2Installed: nil)
-            }
-            if let run = runLoginShell(#"if command -v opencode2 >/dev/null 2>&1; then printf 'MLXOCL=1\n'; else printf 'MLXOCL=0\n'; fi"#),
-               run.ok, let pos = run.out.range(of: "MLXOCL=", options: .backwards) {
-                switch run.out[pos.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines) {
-                case "1": legacy = true
-                case "0": legacy = false
-                default: break
-                }
-            }
-        }
-        return OpenCodeDetection(probe: probe, legacyOpencode2Installed: legacy)
-    }
-
-    /// The only character special inside single quotes is the quote itself,
-    /// so untrusted text can never escape it.
-    nonisolated static func shellSingleQuoted(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    /// The v1 profile: inline config with no model pin, `--model` on the
-    /// command line. Shared with the MAS instructions tab.
-    nonisolated static func opencodeV1Body(baseURL: String, model: String, cdLine: String,
-                                           budget: AgentBudget.Budget,
-                                           entries: [AgentModelEntry]) -> String {
-        // Force-include the served model (with ITS budget) so `--model`
-        // always resolves, even on an empty registry snapshot.
+    /// OpenCode has no root `--model` flag and resolves models in a shared background service that never sees our
+    /// env: the inline config pins the model and `--standalone` keeps the session in this process.
+    nonisolated static func opencodeBody(baseURL: String, model: String, cdLine: String,
+                                         budget: AgentBudget.Budget, entries: [AgentModelEntry]) -> String {
+        // Force-include the served model (with ITS budget) so the pin always
+        // resolves, even on an empty registry snapshot.
         var list = entries
         if !list.contains(where: { $0.id == model }) {
             list.insert(AgentModelEntry(id: model, budget: budget, vision: false), at: 0)
         }
         return """
-        export OPENCODE_CONFIG_CONTENT='\(AgentConfigs.opencodeJSON(baseURL: baseURL, defaultModel: model, entries: list))'
+        export OPENCODE_CONFIG_CONTENT=\(CLIInstaller.shellQuote(AgentConfigs.opencodeJSON(baseURL: baseURL, defaultModel: model, entries: list, apiKey: APIClient.localKey)))
         \(cdLine)
-        opencode --model \(AgentConfigs.shellArg("mlx/" + model)) "$@"
+        opencode --standalone "$@"
         """
     }
 
-    /// The v2 profile: model pinned in the config, dedicated XDG dir,
-    /// standalone invocation under the RESOLVED binary name — the profile
-    /// itself never depends on the name `opencode2`.
-    nonisolated static func opencodeV2Body(baseURL: String, model: String, cdLine: String,
-                                           budget: AgentBudget.Budget, entries: [AgentModelEntry],
-                                           binary: String) -> String {
-        var list = entries
-        if !list.contains(where: { $0.id == model }) {
-            list.insert(AgentModelEntry(id: model, budget: budget, vision: false), at: 0)
-        }
-        return """
-        export OPENCODE_CONFIG_CONTENT='\(AgentConfigs.opencodeJSON(baseURL: baseURL, defaultModel: model, entries: list, pinModel: true, compaction: true))'
-        export XDG_CONFIG_HOME="$HOME/.mlx-serve/opencode2"
-        \(cdLine)
-        if ! command -v \(binary) >/dev/null 2>&1; then echo "\(binary) is not installed"; exit 127; fi
-        \(binary) --standalone "$@"
-        """
+    /// The launch script around an agent's body; a keyed server's key rides `AgentConfigs.keyEnv`.
+    nonisolated static func fullScript(baseURL: String, body: String, key: String) -> String {
+        "#!/bin/zsh -l\nexport MLX_SERVE_URL='\(baseURL)'\n\(AgentConfigs.keyExport(key))\(body)\n"
     }
 
-    /// The opencode/opencode2 launch body, Zig `cmdLaunch`'s routing as a pure
-    /// function: the probe picks the profile and binary, and a detection failure
-    /// writes and starts nothing. `agentId` is nil on failure.
-    nonisolated static func opencodeScript(forcedV2: Bool, detection: OpenCodeDetection,
-                                           baseURL: String, model: String, cdLine: String,
-                                           budget: AgentBudget.Budget,
-                                           entries: [AgentModelEntry]) -> (script: String, agentId: String?) {
-        switch decideOpenCodeLaunch(forcedV2: forcedV2, detection: detection) {
-        case .v1(let v):
-            let body = opencodeV1Body(baseURL: baseURL, model: model, cdLine: cdLine,
-                                      budget: budget, entries: entries)
-            return ("echo \"detected OpenCode \(v.version); using the v1 integration.\"\n" + body, "opencode")
-        case .v2(let v, let bin):
-            let body = opencodeV2Body(baseURL: baseURL, model: model, cdLine: cdLine,
-                                      budget: budget, entries: entries, binary: bin)
-            let notice = v.map { "echo \"detected OpenCode \($0.version); using the v2 integration.\"\n" } ?? ""
-            return (notice + body, "opencode2")
-        case .notInstalled:
-            return ("""
-            echo 'OpenCode is not installed or is not available on PATH.'
-            echo 'install OpenCode and make sure `opencode` is on PATH, then rerun.'
-            exit 1
-            """, nil)
-        case .undetermined(let out):
-            return ("""
-            echo 'could not determine the installed OpenCode version from `opencode --version`.'
-            echo 'Output:'
-            printf '%s\\n' \(shellSingleQuoted(out))
-            echo 'mlx-serve currently supports OpenCode 1.x (the v1 integration) and 2.x or newer (the v2 integration).'
-            exit 1
-            """, nil)
-        case .shellFailed:
-            return ("""
-            echo 'could not run the login shell to detect OpenCode availability; retry.'
-            exit 1
-            """, nil)
-        case .noV2Binary:
-            return ("""
-            echo 'no OpenCode v2 binary found: `launch opencode2` needs an `opencode` 2.x+ or the legacy `opencode2` on PATH.'
-            echo 'install OpenCode (https://opencode.ai/docs) and rerun, or use `mlx-serve launch opencode`.'
-            exit 1
-            """, nil)
-        }
+    /// An agent's config dir under `~/.mlx-serve`, owner-only: its files can hold the server's key.
+    nonisolated static func privateConfigDir(_ path: String) -> String {
+        let dir = NSString(string: path).expandingTildeInPath
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
+        return dir
     }
 
     /// Write a shell script that sets the right env vars / config for the given
@@ -270,45 +163,24 @@ final class CLILauncher: ObservableObject {
     /// now it runs in a terminal row of the chat window like the sandbox ones.
     static func launchCommand(_ cli: LauncherCLI, baseURL: String, servedModelId: String,
                               budget: AgentBudget.Budget, entries: [AgentModelEntry],
-                              workingDirectory: String?, resume: Bool = false,
-                              opencodeDetection: OpenCodeDetection? = nil) -> (executable: String, args: [String]) {
+                              workingDirectory: String?, resume: Bool = false) -> (executable: String, args: [String]) {
         let cdLine = workingDirectory.map { "cd '\($0)'" } ?? ""
-        var script: String
-        // The LauncherCLI whose config + skill the launch installs: under the
-        // OpenCode rows the DETECTED generation picks it, not the row's name.
-        var configAgentId: String? = cli.id
-        if cli.id == "opencode" || cli.id == "opencode2" {
-            // Detection runs before any config is written: the v2 profile
-            // ships different files (cli.json + monitor plugin), and a failed
-            // detection writes nothing and launches nothing (no fallback).
-            let detection = opencodeDetection
-                ?? Self.probeOpenCode(forcedV2: cli.id == "opencode2")
-            let routed = Self.opencodeScript(forcedV2: cli.id == "opencode2",
-                                             detection: detection, baseURL: baseURL,
-                                             model: servedModelId, cdLine: cdLine,
-                                             budget: budget, entries: entries)
-            script = routed.script
-            configAgentId = routed.agentId
-        } else {
-            script = cli.scriptBody(baseURL, servedModelId, cdLine, budget, entries)
-        }
-        if let agentId = configAgentId {
-            // Config files before launch: the budget travels with them —
-            // neither CLI reads `/v1/models` on its own, so the numbers baked
-            // here ARE the contexts they believe the models have.
-            Self.cli(id: agentId)?.prepareConfig?(baseURL, servedModelId, budget, entries)
-            if cli.requiresServer { AgentSkills.install(agentId: agentId) }
-        }
+        var script = cli.scriptBody(baseURL, servedModelId, cdLine, budget, entries)
+        // Config files before launch: the budget travels with them —
+        // neither CLI reads `/v1/models` on its own, so the numbers baked
+        // here ARE the contexts they believe the models have.
+        cli.prepareConfig?(baseURL, servedModelId, budget, entries)
+        if cli.requiresServer { AgentSkills.install(agentId: cli.id) }
         if resume, let args = cli.resumeArgs {
             // Nothing to resume fails the CLI (claude: "No conversation found to continue"): start fresh then.
             script = "mlx_agent() {\n\(script)\n}\nmlx_agent \(args) || mlx_agent"
         }
-        let fullScript = "#!/bin/zsh -l\nexport MLX_SERVE_URL='\(baseURL)'\n\(script)\n"
+        let fullScript = Self.fullScript(baseURL: baseURL, body: script, key: APIClient.localKey)
 
         let filename = "mlx-launch-\(cli.id).command"
         let path = NSTemporaryDirectory() + filename
         try? fullScript.write(toFile: path, atomically: true, encoding: String.Encoding.utf8)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
         return ("/bin/zsh", ["-l", "-i", path])
     }
 }
@@ -375,7 +247,7 @@ extension LauncherCLI {
         resumeArgs: "--continue",
         scriptBody: { baseURL, model, cdLine, budget, _ in
             """
-            \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget))
+            \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget, apiKey: APIClient.agentKey))
             \(cdLine)
             claude --dangerously-skip-permissions --plugin-dir "$HOME/.mlx-serve/\(AgentSkills.claudePluginDir)" --model \(AgentConfigs.shellArg(model)) "$@"
             """
@@ -397,9 +269,8 @@ extension LauncherCLI {
         // and the same dir the MAS instructions panel tells the user to create
         // (CLISetupInstructionsTests pins the two against each other).
         prepareConfig: { baseURL, model, budget, _ in
-            let dir = NSString(string: "~/.mlx-serve/pi").expandingTildeInPath
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            let config = AgentConfigs.piModelsJSON(baseURL: baseURL, model: model, budget: budget)
+            let dir = CLILauncher.privateConfigDir("~/.mlx-serve/pi")
+            let config = AgentConfigs.piModelsJSON(baseURL: baseURL, model: model, budget: budget, apiKey: APIClient.agentKey)
             let path = (dir as NSString).appendingPathComponent("models.json")
             try? config.write(toFile: path, atomically: true, encoding: .utf8)
             let settingsPath = (dir as NSString).appendingPathComponent("settings.json")
@@ -417,7 +288,7 @@ extension LauncherCLI {
             // provider. models.json above stays the offline fallback.
             let extDir = (dir as NSString).appendingPathComponent("extensions")
             try? FileManager.default.createDirectory(atPath: extDir, withIntermediateDirectories: true)
-            try? AgentConfigs.piModelsExtensionJS(baseURL: baseURL)
+            try? AgentConfigs.piModelsExtensionJS(baseURL: baseURL, apiKey: APIClient.agentKey)
                 .write(toFile: (extDir as NSString).appendingPathComponent("mlx-models.js"),
                        atomically: true, encoding: .utf8)
         },
@@ -444,9 +315,8 @@ extension LauncherCLI {
         iconSystemName: "terminal",
         useClaudeIcon: false,
         prepareConfig: { baseURL, model, budget, entries in
-            let dir = NSString(string: "~/.mlx-serve/omp").expandingTildeInPath
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try? AgentConfigs.ompModelsYML(baseURL: baseURL, defaultModel: model, entries: entries)
+            let dir = CLILauncher.privateConfigDir("~/.mlx-serve/omp")
+            try? AgentConfigs.ompModelsYML(baseURL: baseURL, defaultModel: model, entries: entries, keyed: !APIClient.localKey.isEmpty)
                 .write(toFile: (dir as NSString).appendingPathComponent("models.yml"),
                        atomically: true, encoding: .utf8)
         },
@@ -487,7 +357,8 @@ extension LauncherCLI {
         ],
         resumeArgs: "resume --last",
         scriptBody: { baseURL, model, cdLine, budget, _ in
-            let args = AgentConfigs.codexConfigArgs(baseURL: baseURL, model: model, budget: budget)
+            let args = AgentConfigs.codexConfigArgs(baseURL: baseURL, model: model, budget: budget,
+                                                    keyed: !APIClient.localKey.isEmpty)
             return """
             \(AgentConfigs.codexBinResolver)
             \(cdLine)
@@ -507,13 +378,12 @@ extension LauncherCLI {
         iconSystemName: "terminal",
         useClaudeIcon: false,
         prepareConfig: { baseURL, model, budget, _ in
-            let dir = NSString(string: "~/.mlx-serve/hermes").expandingTildeInPath
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try? AgentConfigs.hermesConfigYAML(baseURL: baseURL, apiKey: "mlx-serve",
+            let dir = CLILauncher.privateConfigDir("~/.mlx-serve/hermes")
+            try? AgentConfigs.hermesConfigYAML(baseURL: baseURL, apiKey: APIClient.agentKey,
                                                model: model, budget: budget, entries: [])
                 .write(toFile: (dir as NSString).appendingPathComponent("config.yaml"),
                        atomically: true, encoding: .utf8)
-            try? AgentConfigs.hermesEnvFile(baseURL: baseURL)
+            try? AgentConfigs.hermesEnvFile(baseURL: baseURL, apiKey: APIClient.agentKey)
                 .write(toFile: (dir as NSString).appendingPathComponent(".env"),
                        atomically: true, encoding: .utf8)
         },
@@ -533,9 +403,8 @@ extension LauncherCLI {
         id: "zcode", displayName: "ZCode", binaryName: "zcode",
         iconSystemName: "terminal", useClaudeIcon: false,
         prepareConfig: { baseURL, model, budget, entries in
-            let dir = NSString(string: "~/.mlx-serve/zcode").expandingTildeInPath
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try? AgentConfigs.zcodeProviderJSON(baseURL: baseURL, model: model, budget: budget, entries: entries)
+            let dir = CLILauncher.privateConfigDir("~/.mlx-serve/zcode")
+            try? AgentConfigs.zcodeProviderJSON(baseURL: baseURL, model: model, budget: budget, entries: entries, apiKey: APIClient.agentKey)
                 .write(toFile: "\(dir)/provider_config.json", atomically: true, encoding: .utf8)
         },
         resumeArgs: "--continue",
@@ -568,7 +437,7 @@ extension LauncherCLI {
         scriptBody: { baseURL, model, cdLine, _, _ in
             """
             export OPENAI_API_BASE='\(baseURL)/v1'
-            export OPENAI_API_KEY=mlx-serve
+            export OPENAI_API_KEY=\(AgentConfigs.shellArg(APIClient.agentKey))
             \(cdLine)
             aider --model \(AgentConfigs.shellArg("openai/" + model)) --weak-model \(AgentConfigs.shellArg("openai/" + model)) --model-metadata-file ~/.mlx-serve/aider/model-metadata.json "$@"
             """
@@ -621,9 +490,8 @@ extension LauncherCLI {
         iconSystemName: "terminal",
         useClaudeIcon: false,
         prepareConfig: { baseURL, model, budget, entries in
-            let dir = NSString(string: "~/.mlx-serve/grok").expandingTildeInPath
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try? AgentConfigs.grokConfigTOML(baseURL: baseURL, model: model, budget: budget, entries: entries)
+            let dir = CLILauncher.privateConfigDir("~/.mlx-serve/grok")
+            try? AgentConfigs.grokConfigTOML(baseURL: baseURL, model: model, budget: budget, entries: entries, apiKey: APIClient.agentKey)
                 .write(toFile: (dir as NSString).appendingPathComponent("config.toml"),
                        atomically: true, encoding: .utf8)
         },
@@ -639,7 +507,7 @@ extension LauncherCLI {
 
     /// opencode (https://opencode.ai) — registers a custom OpenAI-compatible
     /// provider via the inline `OPENCODE_CONFIG_CONTENT` env var, which MERGES
-    /// over the user's own config. The launcher probes `opencode --version`.
+    /// over the user's own config.
     static let opencode = LauncherCLI(
         id: "opencode",
         displayName: "OpenCode",
@@ -649,48 +517,8 @@ extension LauncherCLI {
         prepareConfig: nil,
         resumeArgs: "--continue",
         scriptBody: { baseURL, model, cdLine, budget, entries in
-            CLILauncher.opencodeV1Body(baseURL: baseURL, model: model, cdLine: cdLine,
-                                       budget: budget, entries: entries)
-        }
-    )
-
-    /// The v2 integration profile (model pinned in the config, dedicated XDG
-    /// dir, monitor plugin, `--standalone`). `launch opencode` routes here on a
-    /// 2.x+ install; this row forces it, resolving the v2 binary name in-shell.
-    static let opencode2 = LauncherCLI(
-        id: "opencode2",
-        displayName: "OpenCode 2",
-        binaryName: "opencode2",
-        iconSystemName: "chevron.left.forwardslash.chevron.right",
-        useClaudeIcon: false,
-        prepareConfig: { baseURL, _, _, _ in
-            let pluginDest = NSString(string: "~/.mlx-serve/opencode2/opencode/plugins/mlx-serve").expandingTildeInPath
-            AgentConfigs.copyOpencode2Plugin(to: pluginDest)
-            let cliDir = NSString(string: "~/.mlx-serve/opencode2/opencode").expandingTildeInPath
-            try? FileManager.default.createDirectory(atPath: cliDir, withIntermediateDirectories: true)
-            let userCli: String
-            if let xdg = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
-                userCli = (xdg as NSString).appendingPathComponent("opencode/cli.json")
-            } else {
-                userCli = NSString(string: "~/.config/opencode/cli.json").expandingTildeInPath
-            }
-            let existing = (try? String(contentsOfFile: userCli, encoding: .utf8)) ?? "{}"
-            let json = AgentConfigs.opencode2CliJSON(existing: existing, baseURL: baseURL)
-            try? json.write(toFile: (cliDir as NSString).appendingPathComponent("cli.json"),
-                            atomically: true, encoding: .utf8)
-        },
-        resumeArgs: "--continue",
-        scriptBody: { baseURL, model, cdLine, budget, entries in
-            var list = entries
-            if !list.contains(where: { $0.id == model }) {
-                list.insert(AgentModelEntry(id: model, budget: budget, vision: false), at: 0)
-            }
-            return """
-            export OPENCODE_CONFIG_CONTENT='\(AgentConfigs.opencodeJSON(baseURL: baseURL, defaultModel: model, entries: list, pinModel: true, compaction: true))'
-            export XDG_CONFIG_HOME="$HOME/.mlx-serve/opencode2"
-            \(cdLine)
-            \(opencodeV2BinResolver) "$@"
-            """
+            CLILauncher.opencodeBody(baseURL: baseURL, model: model, cdLine: cdLine,
+                                     budget: budget, entries: entries)
         }
     )
 

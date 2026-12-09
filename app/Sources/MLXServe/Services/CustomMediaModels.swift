@@ -39,6 +39,7 @@ enum CustomMediaModels {
         if arch.hasPrefix("flux2") {
             return arch.contains("9b") ? .flux2Klein9B_Q4 : .flux2Klein4B_Q4
         }
+        if arch == "krea2_raw" { return .krea2Raw }
         if arch.hasPrefix("krea") { return .krea2Turbo }
         if arch.hasPrefix("mage_flow") || arch == "mageflow" {
             return isEditDir(id) ? .mageFlowEditTurbo : .mageFlowTurbo
@@ -48,6 +49,7 @@ enum CustomMediaModels {
         }
         if arch == "moss_image" { return .mossImageSFT_8bit }
         if arch == "minimax_h3_image" { return .minimaxH3Image_4bit }
+        if arch == "bailingmm_moe_v2_lite" { return .mingImage_8bit }
         return nil
     }
 
@@ -76,6 +78,7 @@ enum CustomMediaModels {
         case "acestep": return .acestepXLTurbo8bit
         case "minimax_music3": return .miniMaxMusic3_8bit
         case "yue2": return .yue2_3B_8bit
+        case "heartmula": return .heartMuLa3B_8bit
         default: return nil
         }
     }
@@ -100,8 +103,6 @@ enum CustomMediaModels {
     /// with, and what its tree is verified against beforehand. nil for archs
     /// no pane serves.
     static func bundle(arch: String, repoId: String) -> MediaBundle? {
-        if arch == "laya" { return .laya(repo: repoId, displayName: repoId, sizeGB: 0.35) }
-        if arch == "kev" { return .kev(repo: repoId, displayName: repoId, sizeGB: 4.2) }
         if arch == "clef" { return .clef(repo: repoId, displayName: repoId, sizeGB: 6.2) }
         if let p = imageFamily(arch: arch, id: repoId) { return p.asCustom(id: repoId).bundle }
         if let p = videoFamily(arch: arch) { return p.asCustom(id: repoId).bundle }

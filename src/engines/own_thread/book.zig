@@ -37,6 +37,10 @@ pub const Req = struct {
     emitted: u32 = 0,
     stats: abi.Stats = .{},
     t0: u64 = 0,
+    /// A refusal's figures for the finished event: what the engine's own admission needed and had. The
+    /// ds4 engine reports an image-expanded prompt as `{tokens, served context}`; the host reads them
+    /// off the event into the 400 it writes.
+    refused: ?[2]u64 = null,
 
     pub fn isCancelled(r: *const Req) bool {
         return r.cancelled.load(.acquire);
@@ -101,6 +105,8 @@ pub const Req = struct {
             .reason = reason,
             .stats = &r.stats,
             .verdict = if (reason == .failed) .{ .code = .failed, .why = abi.span(u8, why) } else .{},
+            .refused_needed = if (r.refused) |f| f[0] else 0,
+            .refused_available = if (r.refused) |f| f[1] else 0,
         };
         _ = r.sink.event(r.sink.ctx, r.id, &ev);
     }

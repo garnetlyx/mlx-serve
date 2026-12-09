@@ -12,7 +12,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const env = @import("../../env.zig");
-const kernelSource = @import("../../mlx/kernels.zig").source;
+const kernels = @import("../../mlx/kernels.zig");
+const kernelSource = kernels.source;
 const mlx = @import("../../mlx/ffi.zig");
 const resident = @import("../../sdk/weights/resident.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
@@ -80,6 +81,7 @@ const fa = @import("prompt/flash_attn.zig");
 /// Directional ablation (ablation.zig): every write to the residual stream loses the direction of the pass's state.
 const abl = @import("ablation.zig");
 const Shard = @import("../../sdk/weights/shard.zig").Shard;
+const array_util = @import("../../mlx/array.zig");
 
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
@@ -341,6 +343,38 @@ pub const Lin = struct {
     }
 };
 
+/// One tensor rank's rows `[lo, hi)` of the LM head (`vocabRange`). Its logits cross to the other ranks `rows` wide,
+/// the last rank's zero-padded, so every rank's part has one shape.
+pub const HeadPart = struct {
+    lin: Lin,
+    lo: usize,
+    hi: usize,
+    rows: usize,
+    size: usize,
+};
+
+/// Rank `rank` of `size`'s rows of a `vocab`-row head: `ceil(vocab / size)` each, the last rank what remains.
+pub fn vocabRange(vocab: usize, rank: usize, size: usize) struct { lo: usize, hi: usize, rows: usize } {
+    const rows = (vocab + size - 1) / size;
+    return .{ .lo = @min(vocab, rank * rows), .hi = @min(vocab, (rank + 1) * rows), .rows = rows };
+}
+
+/// This rank's logits `[L, part.rows]` over the normed rows `xn`, in the head's output dtype, zero past `hi`.
+pub fn vocabPart(sc: *Scope, part: *const HeadPart, xn: A) !A {
+    const y = try part.lin.apply(sc, xn);
+    const n = part.hi - part.lo;
+    if (n == part.rows) return y;
+    return sc.concat(&.{ y, try sc.zeros(&.{ ci(dim(y, 0)), ci(part.rows - n) }, mlx.mlx_array_dtype(y)) }, -1);
+}
+
+/// The ranks' parts as an all-gather stacks them, `[size * L, rows]` in rank order, as the logits `[L, vocab]`.
+pub fn vocabJoin(sc: *Scope, g: A, size: usize, vocab: usize) !A {
+    const rows = dim(g, -1);
+    const L = dim(g, 0) / size;
+    const t = try sc.transpose(try sc.reshape(g, &.{ ci(size), ci(L), ci(rows) }), &.{ 1, 0, 2 });
+    return sc.slice(try sc.reshape(t, &.{ ci(L), ci(size * rows) }), -1, 0, vocab);
+}
+
 pub const Hc = struct {
     fn_w: A, // f32 [mix, hc * dim]
     scale: A, // f32 [mix]: scale[0] for pre, [1] post, [2] comb
@@ -471,14 +505,16 @@ pub const Dsv41Model = struct {
     attn_softmax_kernel: mlx.mlx_fast_metal_kernel,
     /// The wide attention core on the matrix units (`attnGather`); null without them.
     attn_gather: ?GatherAttn = null,
-    /// The routing weight on a fused gate/up's activation (`MOE_WT_SOURCE`); null off the GPU.
-    moe_wt_kernel: ?mlx.mlx_fast_metal_kernel = null,
     /// Wide spans score and weight rows in f16 (`attnWide`); `MLX_SERVE_DSV41_ATTN_F16=0` keeps the f32 chain.
     attn_f16: bool = true,
     idx_score_kernel: mlx.mlx_fast_metal_kernel,
     idx_tile_kernel: mlx.mlx_fast_metal_kernel,
     /// Multi-row NAX indexer scorer (`IDX_NAX_SOURCE`); null without NAX.
     idx_nax_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    /// Release-shape wide NAX indexer scorer (`IDX_NAX_WIDE_SOURCE`, bf16 keys); null without NAX.
+    idx_nax_wide_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    /// Release-shape wide NAX candidate-block gather scorer (`IDX_NAX_WIDE_GATHER_SOURCE`, bf16 keys); null without NAX.
+    idx_nax_wide_gather_kernel: ?mlx.mlx_fast_metal_kernel = null,
     gate_kernel: mlx.mlx_fast_metal_kernel,
     topk_kernel: mlx.mlx_fast_metal_kernel,
     dense_f32x_kernel: mlx.mlx_fast_metal_kernel,
@@ -493,6 +529,7 @@ pub const Dsv41Model = struct {
     rope_tail_only_kernel: mlx.mlx_fast_metal_kernel,
     kv_row_kernel: mlx.mlx_fast_metal_kernel,
     engram_kernel: mlx.mlx_fast_metal_kernel,
+    engram_abl_kernel: mlx.mlx_fast_metal_kernel,
     moe_gu_kernel: mlx.mlx_fast_metal_kernel,
     moe_dn_kernel: mlx.mlx_fast_metal_kernel,
     moe_act_kernel: mlx.mlx_fast_metal_kernel,
@@ -516,6 +553,14 @@ pub const Dsv41Model = struct {
     pair: ?Pair = null,
     /// This process's slice of every expert (`cfg.moe_intermediate_size` is already its width).
     tp: ?Shard = null,
+    /// How the tensor sums carry their parts (`TpSumMode`): rank 0's choice on every rank.
+    tp_sum: TpSumMode = .auto,
+    /// Tensor parallel: this rank's rows of the LM head (`vocabRange`). Every rank projects
+    /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
+    head_part: ?HeadPart = null,
+    /// Tensor parallel: every rank holds its slice of the DSpark stages and its rows of the Markov head, and drafts with
+    /// rank 0 (`InitOpts.draft_shard`).
+    draft_shard: bool = false,
     /// `moeFused`'s unit expand at rows 1..`dkern.max_rows` (`.pre` the zero stream), made once at load.
     tp_units: [dkern.max_rows]Split = undefined,
     /// `dec_state`'s identity: a snapshot names the state it was taken of. Set from `gens` whenever `dec_state` is
@@ -570,10 +615,11 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.attn_softmax_kernel);
         sat.releaseAll();
         if (self.attn_gather) |*g| g.deinit();
-        if (self.moe_wt_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.idx_score_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.idx_tile_kernel);
         if (self.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.gate_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.route_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.hc_mix_kernel);
@@ -591,6 +637,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(self.engram_abl_kernel);
         self.dec.deinit();
         gtwin.deinit();
         self.freeQuant();
@@ -603,7 +650,7 @@ pub const Dsv41Model = struct {
         self.quant_weights.deinit(self.gpa);
     }
 
-    /// Whether the model projects logits (a tensor split's other ranks hold no head).
+    /// Whether the model holds the whole head (a tensor split's other ranks hold only their rows, `head_part`).
     pub fn hasHead(self: *const Dsv41Model) bool {
         return self.head.w.ctx != null or self.head.ext != null;
     }
@@ -686,7 +733,7 @@ pub const Dec = struct {
     fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
         const nax = device.naxAvailable();
         // Without NAX the affine moe_up / moe_down lose to today's MoE kernels at every row count.
-        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = if (nax) null else try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null };
+        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null };
         errdefer d.deinit();
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
         if (d.moe_down) |kd| d.moe_down_rb = dkern.moe_down.probe(gpa, kd, cfg.moe_intermediate_size, cfg.hidden_size) catch |e| blk: {
@@ -786,7 +833,7 @@ test "dsv41 exact: MLX_SERVE_DSV41_EXACT values" {
 }
 
 /// The expert stream's shim's one-row-kernel launch (csrc/dsv41_row_qmv.inc), on the macOS graphs that compile the
-/// shims (as `host/plugin_host_impl.zig`'s `shims`); elsewhere `rowQmv` declines and exact runs each row's projection
+/// shims (as `sdk/host_process.zig`'s `shims`); elsewhere `rowQmv` declines and exact runs each row's projection
 /// on its own.
 const row_qmv_shim: ?type = if (builtin.os.tag == .macos) struct {
     extern "c" fn dsv41_row_qmv(res: *A, x: A, w: A, scales: A, biases: A, group_size: c_int, bits: c_int, mode: [*:0]const u8, s: mlx.mlx_stream) c_int;
@@ -854,6 +901,68 @@ fn exactLayersDecline(m: *const Dsv41Model) ?[]const u8 {
 fn exactMiss(m: *Dsv41Model, li: usize) void {
     m.exact_misses += 1;
     if (m.exact_misses == 1) log.warn("deepseek_v41: an exact verify block at layer {d} ran on the batched kernels (the fused decode kernels declined it): that round may differ from plain decode\n", .{li});
+}
+
+/// The Markov head `[vocab, rank]` in the activation dtype: whole, or under a sharded draft this rank's rows of it
+/// (`vocabRange`, as `head_part`).
+fn markovHead(m: *Dsv41Model, w: *Weights, in_dim: usize, comptime base: []const u8, args: anytype) !A {
+    const whole = try ownDense(m, w, in_dim, base, args, m.act);
+    const p = if (m.draft_shard) m.head_part.? else return whole;
+    const rows = try ownRows(m, whole, p.lo, p.hi, true);
+    release(m, w, whole);
+    const l = try getLin(m, w, in_dim, base, args);
+    inline for (.{ "w", "s", "b" }) |f| release(m, w, @field(l, f));
+    return rows;
+}
+
+/// Rank `t`'s rows of the head `l` (`vocabRange`): views of `l` when `keep_whole` (rank 0, whose DSpark drafts read the
+/// whole head), else owned copies with `l` released, requantized to 8-bit when `head_8bit` and `l` is dense, as rank
+/// 0's whole head is (affine groups run along a row, so a row's codes are the same either way).
+fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard, keep_whole: bool, head_8bit: bool) !HeadPart {
+    const r = vocabRange(m.vocab, t.rank, t.size);
+    if (r.lo >= r.hi) return error.Dsv41VocabSplit;
+    var p = l;
+    inline for (.{ "w", "s", "b" }) |f| if (@field(l, f).ctx != null) {
+        @field(p, f) = try ownRows(m, @field(l, f), r.lo, r.hi, !keep_whole);
+    };
+    if (!keep_whole) {
+        inline for (.{ "w", "s", "b" }) |f| release(m, w, @field(l, f));
+        if (p.s.ctx == null and head_8bit) p = try quantizeLin(m, w, p, 8, 64);
+    }
+    return .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size };
+}
+
+/// Rows `[lo, hi)` of the 2-D `x`, evaluated and owned by `m`: a view of `x`, or with `copy` a buffer of its own.
+fn ownRows(m: *Dsv41Model, x: A, lo: usize, hi: usize, copy: bool) !A {
+    const sh = mlx.getShape(x);
+    const start = [_]c_int{ ci(lo), 0 };
+    const stop = [_]c_int{ ci(hi), sh[1] };
+    const strides = [_]c_int{ 1, 1 };
+    var v = mlx.mlx_array_new();
+    mlx.check(mlx.mlx_slice(&v, x, &start, 2, &stop, 2, &strides, 2, m.s)) catch |e| {
+        _ = mlx.mlx_array_free(v);
+        return e;
+    };
+    const o = if (copy) blk: {
+        defer _ = mlx.mlx_array_free(v);
+        break :blk try array_util.materializedOwnedCopy(m.s, v);
+    } else v;
+    _ = try m.own(o);
+    try mlx.check(mlx.mlx_array_eval(o));
+    return o;
+}
+
+/// The logits `[L, vocab]` f32 of the collapsed rows `h`: the head over the final norm, or under a vocabulary split this
+/// rank's part gathered with every other rank's. A rank that holds no head has `h` stand in.
+fn headLogits(sc: *Scope, m: *const Dsv41Model, h: A) !A {
+    const eps = m.cfg.rms_norm_eps;
+    if (m.head_part) |*p| {
+        const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+        const part = try vocabPart(sc, p, try sc.rms(h, m.norm, eps));
+        return sc.astype(try vocabJoin(sc, try sc.keep(try gather(part)), p.size, m.vocab), .float32);
+    }
+    if (!m.hasHead()) return sc.astype(h, .float32);
+    return sc.astype(try m.head.apply(sc, try sc.rms(h, m.norm, eps)), .float32);
 }
 
 var ced_env: ?bool = null;
@@ -1254,8 +1363,8 @@ fn loadExperts(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize,
 pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize, trunk_li: ?usize) !Layer {
     const c = &m.cfg;
     const d = c.hidden_size;
-    // A tensor split slices the trunk's heads and experts; the DSpark stages load whole.
-    const whole: usize = if (trunk_li == null) if (m.tp) |t| t.size else 1 else 1;
+    // A tensor split slices the trunk's heads and experts; the DSpark stages load whole unless they split too.
+    const whole: usize = if (trunk_li == null and !m.draft_shard) if (m.tp) |t| t.size else 1 else 1;
     const heads = c.num_attention_heads * whole;
     const hd = c.head_dim;
     const og = c.dsv4_o_groups * whole;
@@ -1546,6 +1655,14 @@ pub const IDX_TILE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_tile.
 /// staged once in threadgroup memory across all index heads, accumulating `w * relu(q_h . k)` in f32.
 pub const IDX_NAX_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_nax.metal");
 
+/// Wide NAX indexer (`IH=32, IHD=128`, bf16 keys): 8 simdgroups (`RB=24` query rows/TG), double-buffered
+/// 32-key TG tile, single `matmul2d(32, 32, 128)` per query row x key tile.
+pub const IDX_NAX_WIDE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_nax_wide.metal");
+
+/// Wide NAX candidate-block gather indexer (`IH=32, IHD=128`, bf16 keys): 8 independent simdgroups,
+/// zero threadgroup memory, scoring only each query's `blocks` (`KB * BS` keys) via `matmul2d(16, 32, 32)`.
+pub const IDX_NAX_WIDE_GATHER_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_nax_wide_gather.metal");
+
 /// Router logits `[L, E]` in f32 from bf16 rows: one simdgroup an expert,
 /// 8 inputs a lane per step.
 pub const GATE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/gate.metal");
@@ -1637,7 +1754,6 @@ pub const MOE_DN_GGUF_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_dn
 /// gate+up gather `y` (`[n, 2N]`, gate then up) times its routing weight, the
 /// f32 math of `clampedSwiglu` in its order, rounded once to T.
 pub const MOE_ACT_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_act.metal");
-pub const MOE_WT_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_wt.metal");
 
 /// A prefill MoE call's combine, one element a thread: the row's K sorted down
 /// rows (`inv` names them) summed in f32 plus the shared expert, rounded once to
@@ -1673,6 +1789,7 @@ pub fn buildKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []cons
 }
 
 pub const IDX_INS = [_][*:0]const u8{ "q", "keys", "w", "meta", "wsc" };
+pub const IDX_GATHER_INS = IDX_INS ++ [_][*:0]const u8{"blocks"};
 
 pub fn buildIdxScoreKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_scores", &IDX_INS, &.{"scores"}, IDX_SCORE_SOURCE, "");
@@ -1680,6 +1797,14 @@ pub fn buildIdxScoreKernel() !mlx.mlx_fast_metal_kernel {
 
 pub fn buildIdxNaxKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax", &IDX_INS, &.{"scores"}, IDX_NAX_SOURCE, dkern.attn.HEADER);
+}
+
+pub fn buildIdxNaxWideKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_nax_wide", &IDX_INS, &.{"scores"}, IDX_NAX_WIDE_SOURCE, dkern.attn.HEADER);
+}
+
+pub fn buildIdxNaxWideGatherKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_nax_wide_gather", &IDX_GATHER_INS, &.{"scores"}, IDX_NAX_WIDE_GATHER_SOURCE, dkern.attn.HEADER);
 }
 
 pub const ATTN_INS = [_][*:0]const u8{ "q", "ring", "comp", "topk", "sink", "meta", "scal" };
@@ -1708,10 +1833,19 @@ const ClusterHooksState = struct {
     pair_exchange: ?*const fn (x: A, pre: A, p0: usize, snap: bool, verify: bool) anyerror![2]A = null,
     /// Tensor parallel: every rank's partial `x` summed, lazily (caller frees). Set by distributed.zig on every rank.
     tp_sum: ?*const fn (x: A) anyerror!A = null,
+    /// Tensor parallel: every rank's `x` stacked on axis 0 in rank order, lazily (caller frees); the shapes match. Set
+    /// by distributed.zig on every rank.
+    tp_gather: ?*const fn (x: A) anyerror!A = null,
     /// Tensor parallel, rank 0: one step's ids at `p0` to the other ranks before its forward is built; `snap`: the
     /// step ends at the armed snapshot; `all`: every row's logits; `images`: the rows its image positions take
     /// (`chunkImageRows`, evaluated). Set by distributed.zig.
     tp_step: ?*const fn (ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, images: ?A) anyerror!void = null,
+    /// Tensor parallel, rank 0: true once the other ranks will run one more decode step on the state `gen` they last
+    /// stepped, standing at `n`, its token rank 0's gathered on the GPU (`tpToken`); false when they cannot follow it
+    /// and the step goes with its id (`tp_step`). Set by distributed.zig when every worker has a bell.
+    tp_pipe: ?*const fn (gen: u64, n: usize) anyerror!bool = null,
+    /// Tensor parallel, rank 0, a sharded draft: the states `gens` at `p0s[k]` draft from `t1s[k]`.
+    tp_draft: ?*const fn (gens: []const u64, p0s: []const usize, t1s: []const u32) anyerror!void = null,
     /// Tensor parallel, rank 0: one batched step over the states `gens`, each from `p0s[k]` with `chunks[k]`.
     tp_batch: ?*const fn (gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool) anyerror!void = null,
     /// Tensor parallel, rank 0: the state `gen` is gone.
@@ -1725,7 +1859,7 @@ const ClusterHooksState = struct {
 /// What rank 0 did with a snapshot, for the other ranks to do with their copy: `take` (state `a`'s snapshot kept as
 /// id `b`), `restore` (id `a` made state `b`), `clone` (id `a` copied to id `b`), `free` (id `a`).
 pub const SnapOp = enum(i32) { take, restore, clone, free, capture };
-pub const clusterHooks_shared = @import("../../sdk/util/shared.zig").Shared(ClusterHooksState, "dsv41_cluster", .{});
+pub const clusterHooks_shared = @import("../../sdk/util/shared.zig").Shared(ClusterHooksState, "dsv41_cluster", .{}, @This());
 pub inline fn clusterHooks() *ClusterHooksState {
     return clusterHooks_shared.get();
 }
@@ -1815,8 +1949,15 @@ pub const InitOpts = struct {
     pair: ?Pair = null,
     /// Tensor parallel: the weights hold this rank's slice of every expert and attention head (`Shard.axis`). Every
     /// rank runs the whole forward and sums its attention and MoE outputs with the others (`ClusterHooksState.tp_sum`);
-    /// rank 0 hands each step's ids to the others (`tp_step`, `tpWorkerStep`) and alone projects the logits.
+    /// rank 0 hands each step's ids to the others (`tp_step`, `tpWorkerStep`). Each rank projects its rows of the
+    /// logits and rank 0 gathers them (`head_part`).
     tp: ?Shard = null,
+    /// How the tensor sums carry their parts: rank 0's `tpSumWanted`, the same on every rank.
+    tp_sum: TpSumMode = .auto,
+    /// Tensor parallel: the weights hold this rank's slice of the DSpark stages too (`Shard.stages`), so every rank
+    /// loads them and drafts with rank 0, summing each stage's attention and MoE; the Markov head splits by vocabulary
+    /// rows as the LM head does, and each Markov step gathers every rank's best row (`vocabArgmax`).
+    draft_shard: bool = false,
     /// A dense head served 8-bit (affine, g64): half the bytes every token reads. Lossy.
     head_8bit: bool = false,
     /// The routed experts stream from the pack's bank (`Dsv41Model.streamed`, bound after the load).
@@ -1844,8 +1985,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     const m = try gpa.create(Dsv41Model);
     errdefer gpa.destroy(m);
     const n_layers = cfg.num_hidden_layers;
-    // A tensor split's rank 0 holds the DSpark stages whole and drafts alone.
-    const n_stages: usize = if (opts.dspark and (opts.tp == null or opts.tp.?.rank == 0) and cfg.dsv4_dspark_block_size > 0 and (getOpt(w, "mtp.0.main_proj.weight", .{}) != null or (opts.quant != null and getOpt(w, "mtp.0.main_norm.weight", .{}) != null)))
+    // A tensor split's rank 0 holds the DSpark stages whole and drafts alone, unless every rank holds its slice of them.
+    const n_stages: usize = if (opts.dspark and (opts.tp == null or opts.tp.?.rank == 0 or opts.draft_shard) and cfg.dsv4_dspark_block_size > 0 and stagesShipped(LoadedHas{ .w = w }, opts.quant != null))
         cfg.dsv4_n_compress_ratios - n_layers
     else
         0;
@@ -1881,7 +2022,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .rope_kernel = try buildKernel("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER),
         .rope_tail_only_kernel = try buildKernel("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, ""),
         .kv_row_kernel = try buildKernel("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROW_SOURCE, FP8_HEADER),
-        .engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ""),
+        .engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ENGRAM_HEADER),
+        .engram_abl_kernel = try buildKernel("dsv41_engram_abl", &ENGRAM_ABL_INS, &.{"out"}, ENGRAM_ABL_SOURCE, ENGRAM_HEADER),
         .moe_gu_kernel = try buildKernel("dsv41_moe_gu", &MOE_GU_INS, &.{"out"}, MOE_GU_SOURCE, MOE_HEADER),
         .moe_dn_kernel = try buildKernel("dsv41_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER),
         .moe_act_kernel = try buildKernel("dsv41_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, ""),
@@ -1889,11 +2031,12 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     };
     m.pair = opts.pair;
     m.tp = opts.tp;
+    m.tp_sum = opts.tp_sum;
+    m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
     m.streamed_experts = opts.streamed_experts;
     m.quant = opts.quant;
     defer m.quant = null;
     if (device.naxAvailable()) m.attn_gather = try GatherAttn.init();
-    if (mlx.metalKernelsAvailable()) m.moe_wt_kernel = try buildKernel("dsv41_moe_wt", &.{ "a", "wts" }, &.{"out"}, MOE_WT_SOURCE, "");
     const tp_worker = if (opts.tp) |t| t.rank != 0 else false;
     const worker = if (opts.pair) |p| p.worker else false;
     if (opts.pair) |p| if (p.worker and engramIn(cfg, p.lo, p.hi)) return error.DsvPairEngram;
@@ -1914,6 +2057,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.idx_score_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.idx_tile_kernel);
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_kernel);
@@ -1927,6 +2072,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.kv_row_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(m.engram_abl_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_gu_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
@@ -1934,6 +2080,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     if (device.naxAvailable() and mlx.metalKernelsAvailable()) {
         m.idx_nax_kernel = try buildIdxNaxKernel();
+        m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
+        m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
     }
     if (worker) {
         m.embed = .{ .w = none };
@@ -1948,17 +2096,33 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
             if (getOpt(w, "embed.weight", .{})) |x| release(m, w, x);
             log.info("deepseek_v41: embedding rows read from the pack at each lookup, not resident\n", .{});
         } else m.embed = try getLin(m, w, cfg.hidden_size, "embed", .{});
-        m.head = if (tp_worker) .{ .w = none } else try getLin(m, w, cfg.hidden_size, "head", .{});
-        if (m.head.ext != null) log.info("deepseek_v41: lm head on {s}, as shipped\n", .{opts.quant.?.name()}) else if (!tp_worker and m.head.s.ctx == null) {
-            if (opts.head_8bit) m.head = try quantizeLin(m, w, m.head, 8, 64);
-            log.info("deepseek_v41: lm head {s}\n", .{if (opts.head_8bit) "requantized to 8-bit (MLX_SERVE_DSV41_HEAD8=0 keeps it dense)" else "dense, as shipped"});
+        m.head = try getLin(m, w, cfg.hidden_size, "head", .{});
+        if (m.head.ext != null) {
+            if (tp_worker) m.head = .{ .w = none } else log.info("deepseek_v41: lm head on {s}, as shipped\n", .{opts.quant.?.name()});
+        } else if (tp_worker) {
+            m.head_part = try headPart(m, w, m.head, opts.tp.?, false, opts.head_8bit);
+            m.head = .{ .w = none };
+        } else {
+            if (m.head.s.ctx == null) {
+                if (opts.head_8bit) m.head = try quantizeLin(m, w, m.head, 8, 64);
+                log.info("deepseek_v41: lm head {s}\n", .{if (opts.head_8bit) "requantized to 8-bit (MLX_SERVE_DSV41_HEAD8=0 keeps it dense)" else "dense, as shipped"});
+            }
+            if (opts.tp) |t| m.head_part = try headPart(m, w, m.head, t, true, opts.head_8bit);
         }
+        if (opts.tp) |t| if (m.head_part) |p| {
+            const bits: u32 = if (p.lin.s.ctx != null) p.lin.qp.bits else 16;
+            log.info("deepseek_v41: tensor rank {d} of {d} projects lm head rows [{d}, {d}) of {d}, {d}-bit\n", .{ t.rank, t.size, p.lo, p.hi, m.vocab, bits });
+        };
         m.norm = try ownCast(m, try getW(w, "norm.weight", .{}), m.act);
     }
     m.rope_plain = try buildRope(m, cfg.rope_theta, 0, 1, 0, 0);
     m.rope_yarn = try buildRope(m, cfg.dsv4_compress_rope_theta, if (cfg.rope_yarn) cfg.yarn_orig_max_pos else 0, cfg.yarn_factor, cfg.yarn_beta_fast, cfg.yarn_beta_slow);
     for (0..n_layers) |li| m.layers[li] = if (!m.held(li)) std.mem.zeroes(Layer) else try loadLayer(m, w, "layers", li, li);
     m.ced_split = cedSplit(cfg);
+    // The probes below find the threadgroup the GPU grants by letting MLX refuse a bigger one (M1/M2 cap it at
+    // 384-896). MLX's default handler exits on that refusal, so the load latches errors itself: the server set it
+    // already, but a load from anywhere else (a test fixture, a tool) died at the first refused probe.
+    mlx.installErrorHandler();
     try probeHcThreads(gpa, m);
     try hcFuseInit(gpa, m);
     try probeTopkThreads(gpa, m);
@@ -1986,6 +2150,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         log.info("deepseek_v41: exact DSpark verify (MLX_SERVE_DSV41_EXACT) on {s} (NAX {any}): solo={any}; copy verifies cut to {d} drafts\n", .{ device.gpuArchitecture(&ab) orelse "?", device.naxAvailable(), m.exact.solo, dkern.max_rows - 1 });
     }
     if (n_stages > 0) {
+        if (m.draft_shard and m.head_part == null) return error.Dsv41DraftShardNeedsVocabHead;
         for (0..n_stages) |si| m.layers[n_layers + si] = try loadLayer(m, w, "mtp", si, null);
         const last = n_stages - 1;
         const targets = cfg.dsv4_n_dspark_target_layers;
@@ -1996,10 +2161,11 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
             .norm = try ownCast(m, try getW(w, "mtp.{d}.norm.weight", .{last}), m.act),
             // The release's names (`markov_w1`, the bigram embedding; `markov_w2`, its head) where the pack keeps them.
             .markov_embed = if (getOpt(w, "mtp.{d}.markov_head.markov_w1.weight", .{last}) != null) try ownDense(m, w, rank, "mtp.{d}.markov_head.markov_w1", .{last}, null) else try ownDense(m, w, rank, "mtp.{d}.markov_head.embed", .{last}, null),
-            .markov_head = if (getOpt(w, "mtp.{d}.markov_head.markov_w2.weight", .{last}) != null) try ownDense(m, w, rank, "mtp.{d}.markov_head.markov_w2", .{last}, m.act) else try ownDense(m, w, rank, "mtp.{d}.markov_head.head", .{last}, m.act),
+            .markov_head = if (getOpt(w, "mtp.{d}.markov_head.markov_w2.weight", .{last}) != null) try markovHead(m, w, rank, "mtp.{d}.markov_head.markov_w2", .{last}) else try markovHead(m, w, rank, "mtp.{d}.markov_head.head", .{last}),
             .conf = try ownDense(m, w, cfg.hidden_size + rank, "mtp.{d}.confidence_head.proj", .{last}, .float32),
         };
         m.n_mtp = n_stages;
+        if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: DSpark {s}\n", .{ t.rank, t.size, if (m.draft_shard) "stages and Markov head split, every rank drafts" else "drafts on rank 0 alone" });
         if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
         m.ds_block = cfg.dsv4_dspark_block_size;
     }
@@ -2023,6 +2189,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.attn_gather != null) try warmRing(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, DSpark {d} stages{s}{s}\n", .{ n_layers, m.engrams.len, n_stages, if (opts.quant != null) ", weights on " else "", if (opts.quant) |q| q.name() else "" });
     if (m.dec.moe_fp4 != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
+    if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
     return m;
 }
 
@@ -2051,7 +2218,7 @@ fn evalWeights(m: *Dsv41Model) !void {
         try wireLoaded(m);
     }
     xs.clearRetainingCapacity();
-    try collectArrays(m.gpa, &xs, .{ m.embed, m.head, m.norm, m.dspark });
+    try collectArrays(m.gpa, &xs, .{ m.embed, m.head, m.head_part, m.norm, m.dspark });
     for (m.engrams) |e| try collectArrays(m.gpa, &xs, .{ e.wkv, e.qk });
     try evalAll(xs.items);
 }
@@ -2138,6 +2305,43 @@ pub fn dsparkWanted(cfg: *const Config, pair: ?Pair, mtp: ?bool) bool {
     }
     const ds = env.get(.MLX_SERVE_DSV4_DSPARK);
     return (mtp orelse true) or (ds != null and ds.?[0] != '0');
+}
+
+/// Whether a pack's weights hold DSpark's stages: the first stage's projection, or its norm when an outside quant
+/// stores the projection in its own format. A load and a tensor plan share this test.
+fn stagesShipped(names: anytype, quant: bool) bool {
+    return names.has("mtp.0.main_proj.weight") or (quant and names.has("mtp.0.main_norm.weight"));
+}
+
+const LoadedHas = struct {
+    w: *const Weights,
+
+    fn has(self: LoadedHas, key: []const u8) bool {
+        return self.w.get(key) != null;
+    }
+};
+
+const IndexHas = struct {
+    owners: *const weights_load.Owners,
+
+    fn has(self: IndexHas, key: []const u8) bool {
+        if (self.owners.contains(key)) return true;
+        var buf: [96]u8 = undefined;
+        const prefixed = std.fmt.bufPrint(&buf, "{s}{s}", .{ weights_load.dsv41_text_prefix, key }) catch return false;
+        return self.owners.contains(prefixed);
+    }
+};
+
+/// Whether the pack in `dir` ships the stages, read off its index before any weight loads (rank 0's tensor plan, which
+/// must match what its load will find). A pack with no readable index loads every shard: the plan trusts its config.
+/// The norm counts as well as the projection: whether an outside quant holds the pack is not known yet.
+pub fn packShipsStages(io: std.Io, dir_path: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return true;
+    defer dir.close(io);
+    const owners = weights_load.indexOwners(io, arena.allocator(), dir) orelse return true;
+    return stagesShipped(IndexHas{ .owners = &owners }, true);
 }
 
 /// What a load holds of the pack: its safetensors bytes less the Engram tables it preads and the tensors it
@@ -3017,6 +3221,8 @@ pub const Shared = struct {
     /// set by `wideLayer` when it ran the layer's compressor for every span before the span
     /// loop; `attention` then runs none and reads its own causal prefix of the caches.
     compressed: bool = false,
+    /// Set by `wideLayer` when `spIndexSpans` already produced this span's `topk` picks across TP ranks.
+    topk_ready: bool = false,
     /// A replaying chunk's last decoder layer on its last span: nothing but the chunk's logits reads its output rows,
     /// so its MoE routes the last row only (`moeLast`).
     last_row: bool = false,
@@ -3094,7 +3300,9 @@ fn compressed(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, qr: A, p0
     if (ly.ratio == 0) return .{ none, none };
     const clen = (p0 + dim(x, 0)) / ly.ratio;
     if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) try compress(sc, m, st, li, cw, x, p0);
-    if (ly.idx) |*iw| sh.topk = if (clen == 0) none else try indexer(sc, m, st, li, iw, x, qr, p0, sh);
+    if (ly.idx) |*iw| if (!sh.topk_ready) {
+        sh.topk = if (clen == 0) none else try indexer(sc, m, st, li, iw, x, qr, p0, sh);
+    };
     if (clen == 0 or sh.topk.ctx == null) return .{ none, sh.topk };
     return .{ try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s)), sh.topk };
 }
@@ -3407,6 +3615,22 @@ pub fn attnWide(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, keys_w: A, wp: 
     return sc.astype(o, out_dt);
 }
 
+/// Whether `indexScores` will take `indexScoresWideNax` for `(m, s, q, keys)` (release `IH=32, IHD=128`, bf16 keys).
+pub fn useIndexNaxWide(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool {
+    return m.idx_nax_wide_kernel != null and mlx.streamIsGpu(s) and
+        mlx.getShape(q).len == 3 and mlx.getShape(keys).len == 2 and
+        dim(q, 0) > region_rows and dim(keys, 0) > 0 and dim(keys, 1) == 128 and
+        mlx.mlx_array_dtype(keys) == .bfloat16 and dim(q, 1) == 32 and dim(q, 2) == 128;
+}
+
+/// Whether wide prefill uses `indexScoresWideGatherNax` over candidate `blocks` (`IH=32, IHD=128`, bf16 keys).
+pub fn useIndexNaxWideGather(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A, bs: usize, kb: usize) bool {
+    return m.idx_nax_wide_gather_kernel != null and mlx.streamIsGpu(s) and
+        mlx.getShape(q).len == 3 and mlx.getShape(keys).len == 2 and
+        dim(q, 0) > region_rows and dim(keys, 0) > 0 and dim(keys, 1) == 128 and
+        bs > 0 and kb > 0 and mlx.mlx_array_dtype(keys) == .bfloat16 and dim(q, 1) == 32 and dim(q, 2) == 128;
+}
+
 /// Whether `indexScores` will take `indexScoresNax` for `(m, s, q, keys)`.
 pub fn useIndexNax(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool {
     const dt = mlx.mlx_array_dtype(keys);
@@ -3414,8 +3638,10 @@ pub fn useIndexNax(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool 
 }
 
 /// The indexer's scores `[L, nb]` (`IDX_SCORE_SOURCE`): a decode block keeps the scalar kernel's bits,
-/// a wide block takes the multi-row NAX matrix kernel where available and eligible, else `idx_tile`.
+/// a wide block takes the release wide NAX scorer or multi-row NAX matrix kernel where available and eligible, else `idx_tile`.
 pub fn indexScores(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    if (useIndexNaxWide(m, sc.s, q, keys))
+        return indexScoresWideNax(sc, m, q, keys, weights, wscale, p0, ratio);
     if (useIndexNax(m, sc.s, q, keys))
         return indexScoresNax(sc, m, q, keys, weights, wscale, p0, ratio);
     const L = dim(q, 0);
@@ -3425,6 +3651,77 @@ pub fn indexScores(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, 
     if (L > region_rows and nb > 0 and ih % 8 == 0 and ih <= 128 and ihd % 8 == 0)
         return indexScoresTiled(sc, m, q, keys, weights, wscale, p0, ratio);
     return indexScoresScalar(sc, m, q, keys, weights, wscale, p0, ratio);
+}
+
+/// Dispatch geometry for `IDX_NAX_WIDE_SOURCE` (`RB = 24` query rows/TG, `KN = 32` keys/tile).
+pub fn idxNaxWideGeom(L: usize, nb: usize) struct { it: usize, gx: usize, gy: usize } {
+    const row_blocks = (L + 23) / 24;
+    var step: usize = 8;
+    while (step > 1) {
+        const nt = (nb + step * 32 - 1) / (step * 32);
+        if (nt * row_blocks >= 160) break;
+        step /= 2;
+    }
+    const tiles = (nb + step * 32 - 1) / (step * 32);
+    return .{ .it = step, .gx = tiles * 256, .gy = row_blocks };
+}
+
+pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    const L = dim(q, 0);
+    const nb = dim(keys, 0);
+    const geom = idxNaxWideGeom(L, nb);
+    const meta = try sc.ints(&.{ @intCast(p0), @intCast(ratio), @intCast(geom.it) }, &.{3});
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nb) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(geom.gx), ci(geom.gy), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    const q_in = if (mlx.mlx_array_dtype(q) == .bfloat16) q else try sc.astype(q, .bfloat16);
+    const inputs = [_]A{ q_in, keys, weights, meta, try sc.keep(mlx.mlx_array_new_data(&[_]f32{wscale}, &[_]c_int{1}, 1, .float32)) };
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.idx_nax_wide_kernel.?, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// Dispatch geometry for `IDX_NAX_WIDE_GATHER_SOURCE` (`8` rows/TG, `KN = 32` candidate keys/tile).
+pub fn idxNaxWideGatherGeom(L: usize, nc: usize) struct { it: usize, gx: usize, gy: usize } {
+    const row_blocks = (L + 7) / 8;
+    var step: usize = 16;
+    while (step > 1) {
+        const nt = (nc + step * 32 - 1) / (step * 32);
+        if (nt * row_blocks >= 320) break;
+        step /= 2;
+    }
+    const tiles = (nc + step * 32 - 1) / (step * 32);
+    return .{ .it = step, .gx = tiles * 256, .gy = row_blocks };
+}
+
+pub fn indexScoresWideGatherNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize, blocks: A, bs: usize) !A {
+    const L = dim(q, 0);
+    if (mlx.getShape(q).len != 3 or mlx.getShape(keys).len != 2 or dim(keys, 1) != 128 or mlx.getShape(blocks).len != 2 or dim(blocks, 0) != L) return error.Dsv41CandidateIds;
+    const nc = dim(blocks, 1) * bs;
+    const geom = idxNaxWideGatherGeom(L, nc);
+    const meta = try sc.ints(&.{ @intCast(p0), @intCast(ratio), @intCast(geom.it) }, &.{3});
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nc) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(geom.gx), ci(geom.gy), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BS", ci(bs)));
+    const q_in = if (mlx.mlx_array_dtype(q) == .bfloat16) q else try sc.astype(q, .bfloat16);
+    const blk_in = if (mlx.mlx_array_dtype(blocks) == .int32) blocks else try sc.astype(blocks, .int32);
+    const inputs = [_]A{ q_in, keys, weights, meta, try sc.keep(mlx.mlx_array_new_data(&[_]f32{wscale}, &[_]c_int{1}, 1, .float32)), blk_in };
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.idx_nax_wide_gather_kernel.?, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
 /// Tile and dispatch geometry for `IDX_NAX_SOURCE`.
@@ -3833,10 +4130,14 @@ pub fn topkRows(sc: *Scope, m: *const Dsv41Model, x: A, k: usize) !A {
 /// also publishes its pinned top blocks; later index sources score only
 /// inside them.
 pub fn indexer(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx, x: A, qr: A, p0: usize, sh: *Shared) !A {
+    return indexerWithNb(sc, m, st, li, iw, x, qr, p0, null, sh);
+}
+
+fn indexerWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx, x: A, qr: A, p0: usize, nb_override: ?usize, sh: *Shared) !A {
     const c = &m.cfg;
     const L = dim(x, 0);
     const q = try ropeQat(sc, m, try sc.reshape(try iw.wq_b.apply(sc, qr), &.{ ci(L), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) }), m.rope_yarn.fwd, try sc.i(ci(p0)), 1.0, .fp4_ue8m0, .float32);
-    return indexerQ(sc, m, st, li, try rowLinear(sc, &iw.weights_proj, x), q, p0, sh);
+    return indexerQWithNb(sc, m, st, li, try rowLinear(sc, &iw.weights_proj, x), q, p0, nb_override, sh);
 }
 /// the widest call the indexer's linears give the gemv twin, a verify's widest (5 drafts and the bonus
 /// row; the twin itself takes up to gemv_twin.zig's `max_rows`, its `served` table's launches measured at 2..6).
@@ -3854,18 +4155,20 @@ fn rowLinear(sc: *Scope, l: *const Lin, x: A) !A {
 
 /// `indexer` from the rows' roped, round-tripped index queries `q` [L, heads, dim] f32 and head weights `w` [L, heads].
 fn indexerQ(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, sh: *Shared) !A {
+    return indexerQWithNb(sc, m, st, li, w, q, p0, null, sh);
+}
+
+fn indexerQWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, nb_override: ?usize, sh: *Shared) !A {
     const c = &m.cfg;
     const L = dim(q, 0);
     const r: usize = m.ratio(li);
-    const nb = (p0 + L) / r;
+    const nb = nb_override orelse (p0 + L) / r;
     const ih = c.dsv4_index_n_heads;
     const ihd = c.dsv4_index_head_dim;
     const owner = m.latest(li, Dsv41Model.isOwner);
     const keys = try sc.keep(try st.layers[owner].idx_k.?.view(nb, sc.s));
     if (try indexerFused(sc, m, li, w, q, keys, p0, r, sh)) |picks| return picks;
     const wscale = 1.0 / @sqrt(@as(f32, @floatFromInt(ihd))) / @sqrt(@as(f32, @floatFromInt(ih)));
-    // A query sees the groups that end at or before it.
-    var scores = try indexScores(sc, m, q, keys, w, wscale, p0, r); // [L, nb]
     const lens_h = try sc.a.alloc(i32, L);
     defer sc.a.free(lens_h);
     for (lens_h, 0..) |*v, l| v.* = @intCast((p0 + l + 1) / r);
@@ -3876,6 +4179,31 @@ fn indexerQ(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: u
     const bs: usize = c.dsv41_candidate_block_size;
     const n_blocks = (nb + bs - 1) / bs;
     const kb: usize = c.dsv41_candidate_topk_blocks;
+    const k = @min(@as(usize, c.dsv4_index_topk), nb);
+
+    // Later index layers with compact int32 candidate block IDs score only the candidate blocks directly.
+    if (cand_src >= 0 and li > @as(usize, @intCast(cand_src)) and sh.cand.ctx != null and mlx.mlx_array_dtype(sh.cand) == .int32) {
+        if (mlx.getShape(sh.cand).len != 2 or dim(sh.cand, 0) != L) return error.Dsv41CandidateIds;
+        const ckb = dim(sh.cand, 1);
+        if (!useIndexNaxWideGather(m, sc.s, q, keys, bs, ckb)) return error.Dsv41CandidateIds;
+        const g_scores = try indexScoresWideGatherNax(sc, m, q, keys, w, wscale, p0, r, sh.cand, bs);
+        const local_idx = try topkRows(sc, m, g_scores, @min(k, dim(g_scores, 1)));
+        const bs_i = try sc.i(ci(bs));
+        const blk_slot = try sc.op2(mlx.mlx_floor_divide, local_idx, bs_i);
+        const off = try sc.sub(local_idx, try sc.mul(blk_slot, bs_i));
+        const blk = try sc.takeAlong(sh.cand, blk_slot, -1);
+        const raw = try sc.add(try sc.mul(blk, bs_i), off);
+        const valid = try sc.op2(mlx.mlx_logical_and, try sc.op2(mlx.mlx_greater_equal, blk, try sc.i(0)), try sc.op2(mlx.mlx_less, raw, lens_i));
+        const picked = try sc.where(valid, raw, try sc.i(-1));
+        if (m.trace) |t| {
+            var o = mlx.mlx_array_new();
+            try t.put("topk_{d}", .{li}, try sc.res(mlx.mlx_sort_axis(&o, picked, -1, sc.s), &o));
+        }
+        return picked;
+    }
+
+    // A query sees the groups that end at or before it.
+    var scores = try indexScores(sc, m, q, keys, w, wscale, p0, r); // [L, nb]
     if (cand_src >= 0 and li == @as(usize, @intCast(cand_src)) and n_blocks <= kb) {
         // Every block is kept; the ones it would mask are all -inf in the later sources too (same ratio).
         sh.cand = none;
@@ -3889,15 +4217,18 @@ fn indexerQ(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: u
         blocks = try sc.where(try sc.op2(mlx.mlx_equal, try sc.astype(bidx, .float32), last), try sc.f(std.math.inf(f32)), blocks);
         const chosen = try topkRows(sc, m, blocks, kb);
         const reach = try sc.op2(mlx.mlx_greater, try sc.takeAlong(blocks, chosen, -1), ninf);
-        var o = mlx.mlx_array_new();
-        sh.cand = try sc.res(mlx.mlx_put_along_axis(&o, try sc.zeros(&.{ ci(L), ci(n_blocks) }, .bool_), chosen, reach, -1, sc.s), &o);
+        if (m.trace == null and useIndexNaxWideGather(m, sc.s, q, keys, bs, kb) and igroup.gatherWideOn(nb, bs, kb, c.dsv4_index_topk)) {
+            sh.cand = try sc.where(reach, chosen, try sc.i(-1));
+        } else {
+            var o = mlx.mlx_array_new();
+            sh.cand = try sc.res(mlx.mlx_put_along_axis(&o, try sc.zeros(&.{ ci(L), ci(n_blocks) }, .bool_), chosen, reach, -1, sc.s), &o);
+        }
     } else if (cand_src >= 0 and li > @as(usize, @intCast(cand_src)) and sh.cand.ctx != null) {
         if (mlx.mlx_array_dtype(sh.cand) != .bool_) return error.Dsv41CandidateIds;
         var o = mlx.mlx_array_new();
         const rep = try sc.res(mlx.mlx_repeat_axis(&o, sh.cand, ci(bs), -1, sc.s), &o);
         scores = try sc.where(try sc.slice(rep, -1, 0, nb), scores, ninf);
     }
-    const k = @min(@as(usize, c.dsv4_index_topk), nb);
     const idx = try topkRows(sc, m, scores, k);
     // Every pick is a group the query sees once all of the chunk's rows see all nb groups.
     const picked = if (lens_h[0] == nb) idx else try sc.where(try sc.op2(mlx.mlx_less, idx, lens_i), idx, try sc.i(-1));
@@ -3931,7 +4262,7 @@ pub fn gatherMm(sc: *Scope, x: A, b: *const Bank, lhs: A, idx: A, sorted: bool) 
     if (b.qp.mode == .gguf) return sc.keep(try gguf_kernels.gatherLinear(gguf_kernels.infoOf(b.w, b.s).?, x, b.w, lhs, idx, sorted, sc.s));
     var o = mlx.mlx_array_new();
     if (b.s.ctx == null) return sc.res(mlx.mlx_gather_mm(&o, x, try sc.transpose(b.w, &.{ 0, 2, 1 }), lhs, idx, sorted, sc.s), &o);
-    return sc.res(mlx.mlx_gather_qmm(&o, x, b.w, b.s, b.b, lhs, idx, true, mlx.mlx_optional_int.some(@intCast(b.qp.group_size)), mlx.mlx_optional_int.some(@intCast(b.qp.bits)), b.qp.mode.cstr(), sorted, sc.s), &o);
+    return sc.res(mlx.mlx_gather_qmm(&o, x, b.w, b.s, b.b, lhs, idx, true, mlx.mlx_optional_int.some(@intCast(b.qp.group_size)), mlx.mlx_optional_int.some(@intCast(b.qp.bits)), b.qp.mode.cstr(), .{ .ctx = null }, sorted, sc.s), &o);
 }
 
 pub fn gateUp(sc: *Scope, e: *const Experts, x: A, lhs: A, idx: A, sorted: bool) ![2]A {
@@ -4354,14 +4685,14 @@ fn slotWide(sc: *Scope, m: *const Dsv41Model, src: streamed.Routed, li: usize, x
     return sc.astype(try sc.add(try sc.sum(try sc.astype(rows_k, .float32), 1, false), try sc.astype(sh, .float32)), dt);
 }
 
-/// The fused gate/up bank's products with the clamped SwiGLU in one NAX kernel (`[n, 1, inter]`), or null where it does
-/// not serve (no fused bank, a limit that is not a whole number).
-fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: A, sidx: A) !?A {
+/// The fused gate/up bank's weighted products with clamped SwiGLU in one NAX kernel (`[n, 1, inter]`), or null
+/// where it does not serve (no fused bank, a limit that is not a whole number).
+fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: A, sidx: A, w_sorted: A) !?A {
     const gu = e.gu orelse return null;
     const lim = m.cfg.dsv4_swiglu_limit;
     if (gu.qp.mode != .affine or gu.s.ctx == null or lim < 0 or lim != @floor(lim) or !verify_qmm_nax.verifyQmmNaxAvailable()) return null;
     const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
-    const y = (try gather_nax.sortedGateUpFused(x3, rows, gu.w, gu.s, gu.b, sidx, sigtab, @intFromFloat(lim), gu.qp.bits, gu.qp.group_size, false, true, sc.s)) orelse return null;
+    const y = (try gather_nax.sortedGateUpFusedWeighted(x3, rows, gu.w, gu.s, gu.b, sidx, sigtab, w_sorted, @intFromFloat(lim), gu.qp.bits, gu.qp.group_size, false, true, sc.s)) orelse return null;
     return try sc.keep(y);
 }
 
@@ -4429,12 +4760,7 @@ fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, 
     const sidx = try sc.take(flat, order, 0);
     const x3 = try sc.reshape(x, &.{ ci(L), 1, ci(d) });
     const w_sorted = try sc.take(try sc.reshape(wts, &.{ci(n)}), order, 0);
-    const act = if (try gateUpPaired(sc, m, e, x3, rows, sidx)) |a| blk: {
-        // The routing weight on the activation, as the split path's kernel applies it.
-        const inter = dim(a, -1);
-        if (m.moe_wt_kernel) |kw| break :blk try flatKernel(sc, kw, &.{ a, w_sorted }, &.{ ci(n), 1, ci(inter) }, dt, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
-        break :blk try sc.astype(try sc.mul(a, try sc.reshape(w_sorted, &.{ ci(n), 1, 1 })), dt);
-    } else blk: {
+    const act = (try gateUpPaired(sc, m, e, x3, rows, sidx, w_sorted)) orelse blk: {
         if (try ggufGateUp(sc, m, e, x3, rows, sidx, w_sorted)) |a| break :blk a;
         const y = if (e.gu) |*gu| try sortedBank(sc, x3, rows, gu, sidx) else try sc.concat(&.{ try sortedBank(sc, x3, rows, &e.gate, sidx), try sortedBank(sc, x3, rows, &e.up, sidx) }, -1); // [n, 1, 2 inter]
         const inter = dim(y, -1) / 2;
@@ -4557,16 +4883,47 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
     };
     if (ly.experts.ext) |*e| return withShared(sc, m, ly, x, try routedOutside(sc, m, e, x, r.idx, r.wts));
     const y = try moePartial(sc, m, ly, x, r.idx, r.wts);
-    return if (li < m.n_layers) tpSum(sc, m, y) else sc.astype(y, m.act);
+    return if (li < m.n_layers or m.draft_shard) tpSum(sc, m, y) else sc.astype(y, m.act);
 }
 
-/// `x` summed over the tensor-parallel ranks (itself unsplit), in `m.act`: f32 at decode width, so the sum rounds once.
+/// How a tensor group's sums carry their parts: `auto` keeps a pair's rule and sums past a pair in the activation dtype
+/// (JACCL accumulates in f32 and rounds once); `bf16` does so at any size; `f32` sums a wider part wider past a pair.
+pub const TpSumMode = enum(u8) { auto, bf16, f32 };
+
+/// Rank 0's `DSV41_TP_SUM`; its plan carries the mode to the workers, so every rank hands the collective one dtype.
+/// A value it does not know refuses the load, as a worker refuses a mode it does not know.
+pub fn tpSumWanted() !TpSumMode {
+    return tpSumFrom(env.get(.DSV41_TP_SUM));
+}
+
+fn tpSumFrom(v: ?[*:0]const u8) !TpSumMode {
+    const raw = std.mem.span(v orelse return .auto);
+    return std.meta.stringToEnum(TpSumMode, raw) orelse {
+        log.err("deepseek_v41: DSV41_TP_SUM={s} is not a mode (auto, bf16, f32)\n", .{raw});
+        return error.DsvTpSumUnknown;
+    };
+}
+
+/// Whether `tpSum` always sums in the activation dtype for `mode` and group `size`, rather than keeping wider parts
+/// in f32 (two-rank already-activation-dtype inputs still sum as-is under the pair rule). Single source of truth for
+/// both `tpSum` and the peer cache settings key (`numerics.tpSumFor`).
+pub fn tpSumAsIs(mode: TpSumMode, size: usize) bool {
+    return switch (mode) {
+        .bf16 => true,
+        .auto => size > 2,
+        .f32 => false,
+    };
+}
+
+/// `x` summed over the tensor-parallel ranks (itself unsplit), in `m.act`: f32 at decode width, so the sum rounds once,
+/// unless `m.tp_sum` sums it as it is.
 pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
     if (m.tp == null) return sc.astype(x, m.act);
     const sum = clusterHooks().tp_sum orelse return error.DsvTpNotJoined;
     // Two ranks' bf16 parts sum as they are: one rounding of their f32 sum, as the cast back makes (JACCL rounds on the
     // CPU, so a tie can land apart). A wider part sums wider at decode width.
-    const as_is = mlx.mlx_array_dtype(x) == m.act and m.tp.?.size == 2;
+    const pair_rule = mlx.mlx_array_dtype(x) == m.act and m.tp.?.size == 2;
+    const as_is = tpSumAsIs(m.tp_sum, m.tp.?.size) or pair_rule;
     const part = if (as_is or dim(x, 0) > region_rows) try sc.astype(x, m.act) else try sc.astype(x, .float32);
     return sc.astype(try sc.keep(try sum(part)), m.act);
 }
@@ -4688,9 +5045,12 @@ fn routedOutside(sc: *Scope, m: *const Dsv41Model, e: *const [3]outside.Weight, 
 /// sigmoid of the signed sqrt of a per-copy normalized stream-key dot.
 /// Under an ablation the value loses the pass's direction first (`abl.ablateValue`).
 pub fn engramApply(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A, rows: A) !A {
-    const kv = try abl.ablateValue(sc, m, try engramWkv(sc, e, try sc.astype(rows, m.act)));
-    if (mlx.streamIsGpu(sc.s)) return engramGate(sc, m, e.qk, x, kv);
-    return engramGateOps(sc, m, e.qk, x, kv);
+    const kv = try engramWkv(sc, e, try sc.astype(rows, m.act));
+    if (mlx.streamIsGpu(sc.s)) {
+        if (m.ablation) |ab| return engramGateAbl(sc, m, e.qk, x, kv, ab);
+        return engramGate(sc, m, e.qk, x, kv);
+    }
+    return engramGateOps(sc, m, e.qk, x, try abl.ablateValue(sc, m, kv));
 }
 
 /// `engramApply` over each row on its own, as the plain step at the row's position projects it (`Exact.engram`).
@@ -4744,13 +5104,28 @@ pub fn engramGateOps(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
     return sc.astype(out, mlx.mlx_array_dtype(x));
 }
 
-/// `engramGateOps` as one kernel (`ENGRAM_SOURCE`), a threadgroup a (row, copy).
-pub fn engramGate(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
+fn engramCst(sc: *Scope, m: *const Dsv41Model) !A {
     const c = &m.cfg;
     const d = c.hidden_size;
-    const tg = mlxRowReduceThreads(d);
     const cst_v = [_]f32{ @floatCast(1.0 / @as(f64, @floatFromInt(d))), c.rms_norm_eps, 1.0 / @sqrt(@as(f32, @floatFromInt(d))) };
-    const cst = try sc.keep(mlx.mlx_array_new_data(&cst_v, &[_]c_int{cst_v.len}, 1, .float32));
+    return sc.keep(mlx.mlx_array_new_data(&cst_v, &[_]c_int{cst_v.len}, 1, .float32));
+}
+
+/// Elements per thread cached in registers (`h_buf` in `engram.metal` and `engram_abl.metal`);
+/// wider rows fall back to re-reading `x`. At M1/M2's 928-thread cap, 928 * 8 = 7424 still covers D = 5120.
+const ENGRAM_CACHE_ELEMS_PER_THREAD: usize = 8;
+
+/// Whether `engram.metal` and `engram_abl.metal` hold `d` in per-thread registers at `tg` threads.
+fn engramCachedInRegs(d: usize, tg: usize) bool {
+    return d <= tg * ENGRAM_CACHE_ELEMS_PER_THREAD;
+}
+
+fn engramGateLaunchTg(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal_kernel, inputs: []const A, x: A, tg: usize) !A {
+    const c = &m.cfg;
+    const d = c.hidden_size;
+    // Reduction assumes `tg` is 1 or a simdgroup multiple <= 1024; kernels guard register caching on `engramCachedInRegs`.
+    std.debug.assert(tg == 1 or (tg % 32 == 0 and tg <= 1024));
+    std.debug.assert(d == dim(x, -1));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const sh = mlx.getShape(x);
@@ -4759,13 +5134,29 @@ pub fn engramGate(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(tg), ci(c.dsv4_hc_mult), ci(dim(x, 0))));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", dt));
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, kv, qk, cst }, 4);
+    const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.engram_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+fn engramGateLaunch(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal_kernel, inputs: []const A, x: A) !A {
+    return engramGateLaunchTg(sc, m, kernel, inputs, x, mlxRowReduceThreads(m.cfg.hidden_size));
+}
+
+/// `engramGateOps` as one kernel (`ENGRAM_SOURCE`), a threadgroup a (row, copy).
+pub fn engramGate(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
+    const cst = try engramCst(sc, m);
+    return engramGateLaunch(sc, m, m.engram_kernel, &.{ x, kv, qk, cst }, x);
+}
+
+/// Fused ablated `engramGate` (`ENGRAM_ABL_SOURCE`): projects `ab.r` out of `kv`'s value slice in f32 before gating.
+pub fn engramGateAbl(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A, ab: abl.Ablation) !A {
+    const cst = try engramCst(sc, m);
+    return engramGateLaunch(sc, m, m.engram_abl_kernel, &.{ x, kv, qk, cst, ab.r, ab.s }, x);
 }
 
 /// The threads MLX's sum gives a contiguous row of `n` floats (`threadgroup_size_from_row_size`);
@@ -4781,9 +5172,14 @@ fn mlxRowReduceThreads(n: usize) usize {
 /// [L, (hc + 1) * D]: the three row sums in MLX's order (`mlxRowReduceThreads`: each thread its
 /// 4-wide blocks then its tail, simd sums, then the simdgroup partials), then every op of the
 /// chain in its order, uncontracted, so the bits are the chain's. cst = {1 / D, eps, 1 / sqrt(D)}.
-pub const ENGRAM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram.metal");
+pub const ENGRAM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram.metal") ++ kernels.tg1024_tail;
+pub const ENGRAM_ABL_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram_abl.metal") ++ kernels.tg1024_tail;
+/// Both engram kernels run at `mlxRowReduceThreads` (1024 at D = 5120), the width their row sums copy MLX's order at;
+/// their register-cached row needs the 1024-thread bound (`kernels.tg1024_header`).
+pub const ENGRAM_HEADER = kernels.tg1024_header;
 
 pub const ENGRAM_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst" };
+pub const ENGRAM_ABL_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst", "dir", "strength" };
 
 // ── the forward ──────────────────────────────────────────────────────────
 
@@ -5248,14 +5644,64 @@ pub fn spliceImages(sc: *Scope, m: *const Dsv41Model, emb: A, id_arr: A, ids: []
     return sc.where(try sc.expand(mask.*, -1), picked, emb);
 }
 
+/// Under `tp` a decode token still on the GPU steps every rank without a round trip when the other ranks can follow
+/// (`tpPipeStep`); otherwise rank 0 reads it back and sends it with the step, as a host id goes.
 fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want: Want, vision: ?VisionRows) !A {
     if (want == .encode and (m.ced_split == null or m.pair != null or m.tp != null or st.verify != null)) return error.Dsv41EncodeUnsupported;
     // The pass runs under its state's ablation (`abl.ablate`), the caller's put back at its exit.
     const ablation_was = m.ablation;
     m.ablation = st.ablation;
     defer m.ablation = ablation_was;
+    if (ids == .gpu) {
+        if (mlx.mlx_array_size(ids.gpu) != 1 or m.pair != null or vision != null) return error.Dsv41GpuIdsUnsupported;
+        if (m.tp != null and !try tpPipeStep(m, st, want)) {
+            const one = [_]u32{try hostToken(ids.gpu)};
+            return extendChunk(m, gpa, st, .{ .host = &one }, want, vision);
+        }
+    }
+    return extendChunk(m, gpa, st, ids, want, vision);
+}
+
+/// Whether a tensor rank's decode step keeps its token on the GPU: a worker's always does (rank 0 handed it over as
+/// one); rank 0's when the other ranks last stepped this live state to where it stands and the step needs nothing a
+/// header carries (a snapshot, a verify, every row's logits).
+fn tpPipeStep(m: *const Dsv41Model, st: *const State, want: Want) !bool {
+    if (m.tp.?.rank != 0) return true;
+    const pipe = clusterHooks().tp_pipe orelse return false;
+    if (want != .last or st.verify != null or m.dec_state == null or st != &m.dec_state.?) return false;
+    if (st.snap_at) |at| if (at == st.n + 1) return false;
+    return pipe(m.state_gen, st.n);
+}
+
+/// Whether rank 0 of a tensor split hands decode steps over with their token on the GPU (`ClusterHooksState.tp_pipe`).
+pub fn tpPipeOn() bool {
+    return clusterHooks().tp_pipe != null;
+}
+
+/// Tensor parallel: rank 0's decode token `t` `[1]` int32 on every rank, gathered on the GPU; a worker's `t` only
+/// takes its place in the gather (caller frees).
+fn tpToken(m: *const Dsv41Model, gpa: std.mem.Allocator, t: A) !A {
+    const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const mine = try sc.astype(try sc.reshape(t, &.{1}), .int32);
+    return sc.out(try sc.slice(try sc.keep(try gather(mine)), 0, 0, 1));
+}
+
+/// Tensor-parallel rank past 0: one decode step on the state it stepped last, its token rank 0's (`tpToken`). Rank 0
+/// hands one over only when nothing has moved that state since (`ClusterHooksState.tp_pipe`).
+pub fn tpWorkerPipe(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
+    const st = if (m.dec_state) |*s| s else return error.DistPeerDiverged;
+    if (st.verify != null) return error.DistPeerDiverged;
+    const zero: i32 = 0;
+    const t = mlx.mlx_array_new_data(&zero, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(t);
+    _ = mlx.mlx_array_free(try extendIds(m, gpa, st, .{ .gpu = t }, .last, null));
+}
+
+fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, want: Want, vision: ?VisionRows) !A {
     const c = &m.cfg;
-    const L = switch (ids) {
+    const L = switch (given) {
         .host => |h| h.len,
         .gpu => |t| mlx.mlx_array_size(t),
     };
@@ -5265,6 +5711,15 @@ fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want:
     const p0 = st.n;
     const hc = c.dsv4_hc_mult;
     const d = c.hidden_size;
+    var rank0_tok: A = none;
+    defer if (rank0_tok.ctx != null) {
+        _ = mlx.mlx_array_free(rank0_tok);
+    };
+    if (given == .gpu) {
+        if (L != 1 or m.pair != null) return error.Dsv41GpuIdsUnsupported;
+        if (m.tp != null) rank0_tok = try tpToken(m, gpa, given.gpu);
+    }
+    const ids: Ids = if (rank0_tok.ctx != null) .{ .gpu = rank0_tok } else given;
     // a prompt chunk's Engram row ids hashed and their read thread started first, before the phase
     // change, the embedding and the spans' setup (a decode-sized chunk: after them, below). The thread copies the ids
     // and the tables it is handed, so nothing it reads depends on what follows.
@@ -5293,7 +5748,6 @@ fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want:
     if (L <= region_rows) sat.releaseAll();
     if (m.streamed) |src| try src.phase(promptPhase(L, c.num_experts_per_tok, src.decode_ids));
     if (ids == .gpu) {
-        if (L != 1 or m.pair != null or m.tp != null) return error.Dsv41GpuIdsUnsupported;
         const tv = mlx.mlx_vector_array_new_value(ids.gpu);
         defer _ = mlx.mlx_vector_array_free(tv);
         try mlx.check(mlx.mlx_async_eval(tv));
@@ -5307,7 +5761,7 @@ fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want:
         defer sc.deinit();
         if (try chunkImageRows(&sc, m, ids.host, vr)) |r| img_rows = sc.out(r);
     };
-    if (m.tp) |t| if (t.rank == 0) {
+    if (m.tp) |t| if (t.rank == 0 and ids == .host) {
         const step = clusterHooks().tp_step orelse return error.DsvTpNotJoined;
         // The other ranks know a state by its gen: only the module's own state steps alone.
         if (m.dec_state == null or st != &m.dec_state.?) return error.Dsv41TpStateNotLive;
@@ -5475,8 +5929,7 @@ fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want:
         } else try parts.append(gpa, try hcCollapse(&sc, sp.xs[k], sp.pres[k]));
         h = try sc.concat(parts.items, 0);
     }
-    // A tensor rank past 0 holds no head: its last stream stands in for the logits.
-    const logits = if (!m.hasHead()) try sc.astype(h, .float32) else if (exact_head) try headRows(&sc, m, h) else try sc.astype(try m.head.apply(&sc, try sc.rms(h, m.norm, c.rms_norm_eps)), .float32);
+    const logits = if (exact_head) try headRows(&sc, m, h) else try headLogits(&sc, m, h);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -5627,8 +6080,8 @@ fn followVerify(m: *Dsv41Model, p0: usize) !void {
 
 fn followVerifyOf(m: *Dsv41Model, st: *State, p0: usize) !void {
     const v = st.verify orelse return;
-    if (p0 >= v.n0 and p0 < st.n) try rollbackVerify(m, st, p0 - v.n0);
-    st.dropVerify();
+    if (p0 < v.n0 or p0 > st.n) return st.dropVerify();
+    try finishVerify(m, st.gpa, st, p0 - v.n0);
 }
 
 /// Rank 0 tells the other ranks a state is gone (`ClusterHooksState.tp_free`).
@@ -5637,10 +6090,11 @@ pub fn tpFree(m: *const Dsv41Model, gen: u64) void {
 }
 
 /// What a snapshot read from disk sends the other ranks: its layers' caches and Engram history. The ranks build them
-/// off the same summed stream through whole KV weights, so rank 0's are theirs; the DSpark stages are rank 0's alone.
+/// off the same summed stream through whole KV weights, so rank 0's are theirs; the DSpark windows too when every rank
+/// drafts, else they are rank 0's alone.
 pub fn tpLoadPlan(m: *const Dsv41Model, n: usize) !cache_codec.Plan {
     var l = try cacheLayout(m);
-    l.stages = 0;
+    if (!m.draft_shard) l.stages = 0;
     return cache_codec.Plan.init(l, n, 0);
 }
 
@@ -5713,6 +6167,8 @@ pub fn tpWorkerSnap(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, sna
     switch (op) {
         .capture => {
             const st = try tpStateOf(m, parked, a);
+            // `b` is rank 0's position: a verify chunk no later step closed rolls back to it first (0: an older rank 0).
+            if (b != 0) try followVerifyOf(m, st, @intCast(b));
             st.snap_at = st.n;
             try snapshotStateIfDue(st, a);
         },
@@ -5897,13 +6353,16 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     // the region: no join, no transpose (with an EXL3 `wo_a`).
     const heads_b = run > 1 and m.act == .bfloat16 and try sat.headsLayerBegin(ly.wo_a.ext != null, run * sp.span, m.cfg.dsv4_o_groups, @as(usize, m.cfg.num_attention_heads) / m.cfg.dsv4_o_groups * m.cfg.head_dim, m.act);
     defer sat.headsLayerEnd();
+    const sp_tp = spIndexFits(m, sp, li);
+    if (sp_tp) |tp| try spIndexSpans(m, gpa, st, sp, li, pa.h, pj.qr, tp);
+    const sp_picked = sp_tp != null;
     const src_ratio = if (m.ratio(li) == 0) 0 else m.ratio(m.latest(li, Dsv41Model.isIndexSource));
     for (0..n_spans) |k| {
         const lo, const hi = sp.bounds(k);
         // A span's core intermediates are dropped once built, as in the per-span path.
         var ssc = Scope.init(gpa, m.s);
         defer ssc.deinit();
-        var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .compressed = comp_first };
+        var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .compressed = comp_first, .topk_ready = sp_picked };
         var span_pj: Proj = .{ .q = try ssc.slice(pj.q, 0, lo, hi), .kv = try ssc.slice(pj.kv, 0, lo, hi), .qr = try ssc.slice(pj.qr, 0, lo, hi) };
         if (pj.qt.ctx != null) span_pj.qt = try ssc.slice(pj.qt, 0, lo, hi);
         // Whether this span's run takes a region (its `run` spans all of `sp.span` rows).
@@ -5943,17 +6402,19 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             heads[n_heads] = try sc.keep(ssc.out(if (m.tp != null) try tpSum(&ssc, m, try ly.wo_b.apply(&ssc, oa)) else oa));
             n_heads += 1;
         }
-        hold(&sp.topks[k], sh.topk);
-        hold(&sp.cands[k], sh.cand);
-        if (igroup.endsGroup(k, ig_g, n_spans)) {
-            var ig_ev: std.ArrayList(A) = .empty;
-            defer ig_ev.deinit(gpa);
-            for (ig_start..k + 1) |j| {
-                if (sp.topks[j].ctx != null) try ig_ev.append(gpa, sp.topks[j]);
-                if (sp.cands[j].ctx != null) try ig_ev.append(gpa, sp.cands[j]);
+        if (!sp_picked) {
+            hold(&sp.topks[k], sh.topk);
+            hold(&sp.cands[k], sh.cand);
+            if (igroup.endsGroup(k, ig_g, n_spans)) {
+                var ig_ev: std.ArrayList(A) = .empty;
+                defer ig_ev.deinit(gpa);
+                for (ig_start..k + 1) |j| {
+                    if (sp.topks[j].ctx != null) try ig_ev.append(gpa, sp.topks[j]);
+                    if (sp.cands[j].ctx != null) try ig_ev.append(gpa, sp.cands[j]);
+                }
+                try evalAll(ig_ev.items);
+                ig_start = k + 1;
             }
-            try evalAll(ig_ev.items);
-            ig_start = k + 1;
         }
     }
     const y = try abl.ablate(&sc, m, if (m.tp != null) try sc.concat(heads[0..n_heads], 0) else try ly.wo_b.apply(&sc, try sc.concat(heads[0..n_heads], 0)));
@@ -6012,6 +6473,116 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     // the teardown for the next wide layer of the pass: `wq_b`'s heads first, the attention norm's rows, the roped
     // tail.
     tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
+}
+
+/// Whether a wide layer's indexer row-shards spans across TP ranks (`p0 >= igroup.sp_auto_p0`, NAX GPUs only).
+fn spIndexFits(m: *const Dsv41Model, sp: *const Spans, li: usize) ?Shard {
+    const tp = m.tp orelse return null;
+    const ly = &m.layers[li];
+    if (ly.idx == null or ly.ratio == 0 or sp.floor != null or m.trace != null) return null;
+    const nax = device.naxAvailable() and m.idx_nax_wide_kernel != null and mlx.streamIsGpu(m.s);
+    if (!igroup.spAutoActive(nax, tp.size, sp.p0, sp.span, region_rows, sp.L)) return null;
+    if ((sp.p0 + sp.bounds(0)[1]) / ly.ratio == 0) return null;
+    return tp;
+}
+
+/// Wide index layer `li` row-sharded across TP ranks: each rank scores its row slice of every span (within
+/// `igroup`'s scratch bound), keeps its own candidate-block shard in `sp.cands`, and gathers the compact int32
+/// top-k picks into `sp.topks`. Every rank hands `tp_gather` the same padded `[sum_sr, k_top]` shape regardless
+/// of `sp.L` or `tp.size`.
+fn spIndexSpans(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, h: A, qr: A, tp: Shard) !void {
+    const r: usize = m.layers[li].ratio;
+    const max_sr = igroup.shardRows(sp.span, tp.size);
+    const ig_g = igroup.groupSpans(sp.xs.len, max_sr, (sp.p0 + sp.L) / r);
+    return spIndexSpansGrouped(m, gpa, st, sp, li, h, qr, tp, ig_g);
+}
+
+fn spIndexSpansGrouped(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, h: A, qr: A, tp: Shard, ig_g: usize) !void {
+    const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+    const ly = &m.layers[li];
+    const iw = &ly.idx.?;
+    const r: usize = ly.ratio;
+    const n_spans = sp.xs.len;
+    const k_top: usize = m.cfg.dsv4_index_topk;
+    const cand_src = m.cfg.dsv41_candidate_source;
+    const is_cand_src = cand_src >= 0 and li == @as(usize, @intCast(cand_src));
+    const tp_size: usize = tp.size;
+    const tp_rank: usize = tp.rank;
+    const parts = try gpa.alloc(A, @min(n_spans, @max(1, ig_g)));
+    defer gpa.free(parts);
+    var g_start: usize = 0;
+    while (g_start < n_spans) {
+        const g_end = @min(n_spans, g_start + @max(1, ig_g));
+        var gsc = Scope.init(gpa, m.s);
+        defer gsc.deinit();
+        var sum_sr: usize = 0;
+        for (g_start..g_end) |k| {
+            const lo, const hi = sp.bounds(k);
+            const rows_k = hi - lo;
+            const sr = igroup.shardRange(rows_k, tp_rank, tp_size);
+            const real = sr.hi - sr.lo;
+            const nb = (sp.p0 + hi) / r;
+            sum_sr += sr.padded;
+            if (real == 0 or nb == 0) {
+                if (is_cand_src) hold(&sp.cands[k], none);
+                parts[k - g_start] = try gsc.broadcast(try gsc.i(-1), &.{ ci(sr.padded), ci(k_top) });
+                continue;
+            }
+            var sh: Shared = .{ .cand = sp.cands[k], .floor = sp.floor };
+            var picked = try indexerWithNb(
+                &gsc,
+                m,
+                st,
+                li,
+                iw,
+                try gsc.slice(h, 0, lo + sr.lo, lo + sr.hi),
+                try gsc.slice(qr, 0, lo + sr.lo, lo + sr.hi),
+                sp.p0 + lo + sr.lo,
+                nb,
+                &sh,
+            );
+            if (is_cand_src) hold(&sp.cands[k], sh.cand);
+            const kk = dim(picked, 1);
+            if (kk < k_top) {
+                picked = try gsc.concat(&.{ picked, try gsc.broadcast(try gsc.i(-1), &.{ ci(real), ci(k_top - kk) }) }, 1);
+            }
+            if (real < sr.padded) {
+                picked = try gsc.concat(&.{ picked, try gsc.broadcast(try gsc.i(-1), &.{ ci(sr.padded - real), ci(k_top) }) }, 0);
+            }
+            parts[k - g_start] = try gsc.astype(picked, .int32);
+        }
+        const mine = try gsc.concat(parts[0 .. g_end - g_start], 0);
+        const all = try gsc.keep(try gather(mine));
+        const stacked = try gsc.reshape(all, &.{ ci(tp_size), ci(sum_sr), ci(k_top) });
+        var off: usize = 0;
+        for (g_start..g_end) |k| {
+            const lo, const hi = sp.bounds(k);
+            const rows_k = hi - lo;
+            const sr = igroup.shardRows(rows_k, tp_size);
+            const nb = (sp.p0 + hi) / r;
+            const kk = @min(k_top, nb);
+            if (kk == 0) {
+                hold(&sp.topks[k], none);
+            } else {
+                const flat = try gsc.reshape(try gsc.slice(stacked, 1, off, off + sr), &.{ ci(tp_size * sr), ci(k_top) });
+                var span_picks = try gsc.slice(flat, 0, 0, rows_k);
+                if (kk < k_top) {
+                    var c = mlx.mlx_array_new();
+                    span_picks = try gsc.res(mlx.mlx_contiguous(&c, try gsc.slice(span_picks, 1, 0, kk), false, gsc.s), &c);
+                }
+                hold(&sp.topks[k], span_picks);
+            }
+            off += sr;
+        }
+        var ig_ev: std.ArrayList(A) = .empty;
+        defer ig_ev.deinit(gpa);
+        for (g_start..g_end) |k| {
+            if (sp.topks[k].ctx != null) try ig_ev.append(gpa, sp.topks[k]);
+            if (sp.cands[k].ctx != null) try ig_ev.append(gpa, sp.cands[k]);
+        }
+        try evalAll(ig_ev.items);
+        g_start = g_end;
+    }
 }
 /// A full run's `wo_a` over its region `x` (`[rows, og, in]`, published): the plugin's grouped linear reads that
 /// layout as it is (no join, no transpose), `[rows, og * o_lora]` in `m.act`, a new handle the caller frees.
@@ -6548,9 +7119,8 @@ fn cacheLayout(m: *const Dsv41Model) !cache_codec.Layout {
     return l;
 }
 
-pub fn snapshotImportPlan(m: *const Dsv41Model, header: []const u8) !u64 {
-    const p = try cache_codec.Plan.decode(try cacheLayout(m), header);
-    return p.peak;
+pub fn snapshotImportPlan(m: *const Dsv41Model, header: []const u8) !cache_codec.Plan {
+    return cache_codec.Plan.decode(try cacheLayout(m), header);
 }
 
 fn checkSnapshotRows(r: ?Rows, expected: bool, used: usize, width: usize, dt: mlx.mlx_dtype) !void {
@@ -6770,7 +7340,8 @@ pub fn armPrompt(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A, capture: 
     st.snap_vision_key = key;
     try snapshotIfDue(m);
     // A restored prompt can stand at its boundary already: no step will carry the snapshot to the other ranks.
-    if (st.snap != null) tpSnap(m, .capture, m.state_gen, 0);
+    // Its position rides along: the worker's last verify chunk may still be open, standing past this one.
+    if (st.snap != null) tpSnap(m, .capture, m.state_gen, st.n);
 }
 
 pub fn prefixKey(m: *const Dsv41Model, ids: []const u32, rows: ?A) !u64 {
@@ -7136,8 +7707,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const rows = try gpa.alloc(A, N);
     defer gpa.free(rows);
     for (rows, 0..) |*h, k| h.* = try hcCollapse(&sc, sp.xs[k], sp.pres[k]);
-    // A tensor rank past 0 holds no head: its last streams stand in for the logits.
-    const logits = if (!m.hasHead()) try sc.astype(try sc.concat(rows, 0), .float32) else try sc.astype(try m.head.apply(&sc, try sc.rms(try sc.concat(rows, 0), m.norm, c.rms_norm_eps)), .float32);
+    const logits = try headLogits(&sc, m, try sc.concat(rows, 0));
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -7326,7 +7896,7 @@ pub const DraftAhead = struct {
 };
 /// whether a draft can be launched ahead: the stages loaded.
 pub fn draftAheadOk(m: *const Dsv41Model) bool {
-    return m.dspark != null and m.n_mtp > 0;
+    return m.dspark != null and m.n_mtp > 0 and !m.draft_shard;
 }
 /// whether `a` is the draft `dsparkDraft(m, _, st, t1)` would make now:
 /// the same token, the same position, the same state.
@@ -7362,8 +7932,15 @@ pub fn dsparkDraftCollect(m: *Dsv41Model, gpa: std.mem.Allocator, a: *DraftAhead
     try evalAll(&a.ev);
     return draftRead(&sc, m, gpa, a.t1, &a.ev, a.want_conf, false);
 }
-/// `keep_logits` also copies the Markov-biased rows to the host.
+/// `keep_logits` also copies the Markov-biased rows to the host. A sharded draft names its state to the other ranks
+/// by its gen: only the module's own state drafts alone.
 fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_logits: bool) !DsparkDraft {
+    if (m.draft_shard) {
+        if (m.dec_state == null or st != &m.dec_state.?) return error.Dsv41TpStateNotLive;
+        var out: [1]DsparkDraft = undefined;
+        try dsparkDraftBatched(m, gpa, &.{st}, &.{m.state_gen}, &.{t1}, keep_logits, &out);
+        return out[0];
+    }
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try draftGraph(&sc, m, st, t1, keep_logits);
@@ -7458,75 +8035,101 @@ fn draftRead(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, t1: u32, 
     return .{ .ids = out_ids, .len = len, .logits = host_logits, .confidence = conf };
 }
 
-/// `dsparkDraft` of each of `states` from its committed token `t1s[k]`, into `out[k]` (each owned by the caller): the
-/// stages run once over every state's block, attention per state against its own window of committed main rows, and
-/// the Markov chain steps every state's row at once. `keep_logits` also copies the Markov-biased rows to the host.
-pub fn dsparkDraftBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
+/// `dsparkDraft` of each of `states` (known to the other tensor ranks as `gens`) from its committed token `t1s[k]`,
+/// into `out[k]` (each owned by the caller): the stages run once over every state's block, attention per state against
+/// its own window of committed main rows, and the Markov chain steps every state's row at once. `keep_logits` also
+/// copies the Markov-biased rows to the host (a sharded draft has no whole row to copy).
+pub fn dsparkDraftBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
+    if (states.len == 0 or gens.len != states.len or t1s.len != states.len) return error.Dsv41BatchUnsupported;
+    if (m.draft_shard and states.len > region_rows) return error.Dsv41BatchUnsupported;
+    if (m.draft_shard and keep_logits) return error.Dsv41DraftShardLogits;
     for (states) |st| if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
-    if (agreed(states)) return draftBatchedUnder(m, gpa, states, t1s, keep_logits, out, if (states.len > 0) states[0].ablation else null);
+    if (agreed(states)) return draftBatchedUnder(m, gpa, states, gens, t1s, keep_logits, out, states[0].ablation);
     // States under different ablations draft one at a time, each under its own.
     var made: usize = 0;
     errdefer for (out[0..made]) |*o| o.deinit(gpa);
     for (0..states.len) |k| {
-        try draftBatchedUnder(m, gpa, states[k..][0..1], t1s[k..][0..1], keep_logits, out[k..][0..1], states[k].ablation);
+        try draftBatchedUnder(m, gpa, states[k..][0..1], gens[k..][0..1], t1s[k..][0..1], keep_logits, out[k..][0..1], states[k].ablation);
         made += 1;
     }
 }
 
 /// `dsparkDraftBatched` of states that ablate alike, under their `ablation`.
-fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, t1s: []const u32, keep_logits: bool, out: []DsparkDraft, ablation: ?abl.Ablation) !void {
+fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, keep_logits: bool, out: []DsparkDraft, ablation: ?abl.Ablation) !void {
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
+    if (m.draft_shard) try tpDraft(m, states, gens, t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
+    const g = try batchGraph(&sc, m, gpa, states, t1s, keep_logits);
+    var ev = [_]A{ g.ids, g.conf, g.logits };
+    try evalAll(&ev);
+    try readDrafts(m, gpa, g, t1s, keep_logits, out);
+}
+
+/// Rank 0 of a sharded draft: the states it drafts and their first tokens to every other rank, before its first sum.
+fn tpDraft(m: *const Dsv41Model, states: []const *State, gens: []const u64, t1s: []const u32) !void {
+    if (m.tp.?.rank != 0) return;
+    const send = clusterHooks().tp_draft orelse return error.DsvTpNotJoined;
+    var p0s: [region_rows]usize = undefined;
+    for (states, p0s[0..states.len]) |st, *p| p.* = st.n;
+    try send(gens, p0s[0..states.len], t1s);
+}
+
+/// Tensor-parallel rank past 0: rank 0's sharded draft over its states `gens`, each first brought to `p0s[k]` as rank
+/// 0 kept its open verify; the draft's sums and gathers meet rank 0's and its drafts are dropped.
+pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize, t1s: []const u32) !void {
+    if (!m.draft_shard or gens.len == 0 or gens.len > region_rows) return error.DistPeerDiverged;
+    var states: [region_rows]*State = undefined;
+    for (gens, p0s, states[0..gens.len]) |g, p0, *o| {
+        const st = try tpStateOf(m, parked, g);
+        try followVerifyOf(m, st, p0);
+        if (st.n != p0) return error.DistPeerDiverged;
+        o.* = st;
+    }
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const g = try batchGraph(&sc, m, gpa, states[0..gens.len], t1s, false);
+    try evalAll(&.{g.ids});
+}
+
+/// The draft's lazy outputs: `ids` and `conf` `[N, B]`, `logits` `[N, B, vocab]`; each is `ids` where it was not asked for.
+pub const BatchGraph = struct { ids: A, conf: A, logits: A };
+
+fn wantsConfidence(m: *const Dsv41Model) bool {
+    return m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
+}
+
+pub fn batchGraph(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, t1s: []const u32, keep_logits: bool) !BatchGraph {
     const c = &m.cfg;
     const B = m.ds_block;
     const N = states.len;
-    const hc = c.dsv4_hc_mult;
-    const d = c.hidden_size;
-    const ds = &m.dspark.?;
     const ids = try gpa.alloc(i32, N * B);
     defer gpa.free(ids);
     for (t1s, 0..) |t1, k| for (0..B) |j| {
         ids[k * B + j] = @intCast(if (j == 0) t1 else c.dsv4_dspark_noise_token_id);
     };
-    // the rows by their host ids.
     const uids = try gpa.alloc(u32, N * B);
     defer gpa.free(uids);
     for (uids, ids) |*u, v| u.* = @intCast(v);
-    const emb = try abl.ablate(&sc, m, try embedIds(m, &sc, uids, m.act));
-    var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(hc), ci(d) });
-    var pre = try onehotPre(&sc, m, N * B);
-    for (0..m.n_mtp) |si| x = try stageBlock(&sc, m, states, m.n_layers + si, x, &pre, B);
-    const flat = try hcCollapse(&sc, x, pre);
-    const hout = try sc.reshape(flat, &.{ ci(N), ci(B), ci(d) });
-    const logits = try sc.reshape(try sc.astype(try m.head.apply(&sc, try sc.rms(flat, ds.norm, c.rms_norm_eps)), .float32), &.{ ci(N), ci(B), -1 });
+    const emb = try abl.ablate(sc, m, try embedIds(m, sc, uids, m.act));
+    var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
+    var pre = try onehotPre(sc, m, N * B);
+    for (0..m.n_mtp) |si| x = try stageBlock(sc, m, states, m.n_layers + si, x, &pre, B);
     const firsts = try gpa.alloc(i32, N);
     defer gpa.free(firsts);
     for (firsts, t1s) |*f, t| f.* = @intCast(t);
-    var cur = try sc.ints(firsts, &.{ci(N)});
-    const want_conf = m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
-    var toks: [16]A = undefined;
-    var confs: [16]A = undefined;
-    var rows_k: [16]A = undefined;
-    for (0..B) |k| {
-        const e = try sc.take(ds.markov_embed, cur, 0); // [N, rank]
-        const me = try sc.astype(e, .float32);
-        const bias = try sc.astype(try sc.matmul(try sc.astype(e, m.act), try sc.t2(ds.markov_head)), .float32);
-        const row = try sc.add(try sc.reshape(try sc.slice(logits, 1, k, k + 1), &.{ ci(N), -1 }), bias);
-        rows_k[k] = row;
-        if (want_conf) confs[k] = try sc.matmul(try sc.concat(&.{ try sc.astype(try sc.reshape(try sc.slice(hout, 1, k, k + 1), &.{ ci(N), ci(d) }), .float32), me }, -1), try sc.t2(ds.conf));
-        cur = try sc.astype(try sc.argmax(row, -1), .int32);
-        toks[k] = cur;
-    }
-    const all = try sc.stack(toks[0..B], 1); // [N, B]
-    const rows_all = if (keep_logits) try sc.stack(rows_k[0..B], 1) else all;
-    var ev = [_]A{ all, if (want_conf) try sc.astype(try sc.concat(confs[0..B], -1), .float32) else all, rows_all };
-    try evalAll(&ev);
-    const data = mlx.mlx_array_data_int32(all) orelse return error.NoData;
-    const conf_data: []const f32 = if (want_conf) (mlx.mlx_array_data_float32(ev[1]) orelse return error.NoData)[0 .. N * B] else &.{};
-    const logit_data: []const f32 = if (keep_logits) (mlx.mlx_array_data_float32(rows_all) orelse return error.NoData)[0 .. N * B * m.vocab] else &.{};
+    return draftTail(sc, m, x, pre, try sc.ints(firsts, &.{ci(N)}), wantsConfidence(m), keep_logits);
+}
+
+fn readDrafts(m: *const Dsv41Model, gpa: std.mem.Allocator, g: BatchGraph, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
+    const B = m.ds_block;
+    const N = t1s.len;
+    const want_conf = wantsConfidence(m);
+    const data = mlx.mlx_array_data_int32(g.ids) orelse return error.NoData;
+    const conf_data: []const f32 = if (want_conf) (mlx.mlx_array_data_float32(g.conf) orelse return error.NoData)[0 .. N * B] else &.{};
+    const logit_data: []const f32 = if (keep_logits) (mlx.mlx_array_data_float32(g.logits) orelse return error.NoData)[0 .. N * B * m.vocab] else &.{};
     var made: usize = 0;
     errdefer for (out[0..made]) |*o| o.deinit(gpa);
     for (out[0..N], t1s, 0..) |*o, t1, k| {
@@ -7553,22 +8156,88 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     }
 }
 
+/// The last stage's collapse through the head over its norm, then the Markov bigram bias chained position by position
+/// (greedy), and the confidence head's logit per position when asked. A sharded draft projects this rank's rows of
+/// the head and the Markov head, and each step's token is the best of every rank's (`vocabArgmax`).
+pub fn draftTail(sc: *Scope, m: *const Dsv41Model, x: A, pre: A, firsts: A, want_conf: bool, keep_logits: bool) !BatchGraph {
+    const ds = &m.dspark.?;
+    const B = m.ds_block;
+    const N = dim(x, 0) / B;
+    const d = m.cfg.hidden_size;
+    const flat = try hcCollapse(sc, x, pre);
+    const hout = try sc.reshape(flat, &.{ ci(N), ci(B), ci(d) });
+    const head = if (m.draft_shard) &m.head_part.?.lin else &m.head;
+    const logits = try sc.reshape(try sc.astype(try head.apply(sc, try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps)), .float32), &.{ ci(N), ci(B), -1 });
+    var toks: [16]A = undefined;
+    var confs: [16]A = undefined;
+    var rows_k: [16]A = undefined;
+    var cur = firsts;
+    for (0..B) |k| {
+        const step = try markovStep(sc, m, logits, hout, cur, k, want_conf);
+        rows_k[k] = step.row;
+        confs[k] = step.conf;
+        cur = step.tok;
+        toks[k] = cur;
+    }
+    const all = try sc.stack(toks[0..B], 1); // [N, B]
+    return .{
+        .ids = all,
+        .conf = if (want_conf) try sc.astype(try sc.concat(confs[0..B], -1), .float32) else all,
+        .logits = if (keep_logits) try sc.stack(rows_k[0..B], 1) else all,
+    };
+}
+
+const MarkovStep = struct { row: A, conf: A, tok: A };
+
+/// Position `k`'s logits `[N, rows]` biased by the Markov table row of the previous token `cur`, its greedy token and,
+/// when asked, the confidence head's logit over the position's hidden row beside that embedding.
+fn markovStep(sc: *Scope, m: *const Dsv41Model, logits: A, hout: A, cur: A, k: usize, want_conf: bool) !MarkovStep {
+    const ds = &m.dspark.?;
+    const N = dim(logits, 0);
+    const e = try sc.take(ds.markov_embed, cur, 0); // [N, rank]
+    const bias = try sc.astype(try sc.matmul(try sc.astype(e, m.act), try sc.t2(ds.markov_head)), .float32);
+    const row = try sc.add(try sc.reshape(try sc.slice(logits, 1, k, k + 1), &.{ ci(N), -1 }), bias);
+    const tok = try vocabArgmax(sc, m, row);
+    if (!want_conf) return .{ .row = row, .conf = row, .tok = tok };
+    const hidden = try sc.astype(try sc.reshape(try sc.slice(hout, 1, k, k + 1), &.{ ci(N), ci(dim(hout, 2)) }), .float32);
+    const conf = try sc.matmul(try sc.concat(&.{ hidden, try sc.astype(e, .float32) }, -1), try sc.t2(ds.conf));
+    return .{ .row = row, .conf = conf, .tok = tok };
+}
+
+/// The vocabulary id of each row's largest logit `[N]` int32, the first of equal ones. A sharded draft's row holds this
+/// rank's ids `[lo, hi)`: every rank's best value and id are gathered, and the first rank holding the largest wins,
+/// which is the whole row's first.
+pub fn vocabArgmax(sc: *Scope, m: *const Dsv41Model, row: A) !A {
+    if (!m.draft_shard) return sc.astype(try sc.argmax(row, -1), .int32);
+    const p = &m.head_part.?;
+    const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+    const N = dim(row, 0);
+    const id = try sc.add(try sc.astype(try sc.argmax(row, -1), .float32), try sc.f(@floatFromInt(p.lo)));
+    const mine = try sc.stack(&.{ try sc.max(row, -1, false), id }, 1); // [N, 2]: ids below 2^24 stay exact in f32
+    const all = try sc.reshape(try sc.keep(try gather(mine)), &.{ ci(p.size), ci(N), 2 });
+    const best = try sc.expand(try sc.argmax(try sc.reshape(try sc.slice(all, 2, 0, 1), &.{ ci(p.size), ci(N) }), 0), 0);
+    const ids = try sc.takeAlong(try sc.reshape(try sc.slice(all, 2, 1, 2), &.{ ci(p.size), ci(N) }), best, 0);
+    return sc.astype(try sc.reshape(ids, &.{ci(N)}), .int32);
+}
+
 /// A DSpark stage over `B` draft rows a state: the mixes, norms and FFN over every row, each state's attention
-/// against its own window of committed main rows.
+/// against its own window of committed main rows. A sharded draft sums the attention's and the MoE's output.
 fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: A, pre: *A, B: usize) !A {
     const ly = &m.layers[li];
     const si = li - m.n_layers;
     const pa = try hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
     // The projections read their weights once for every state's rows; the rope and the attention are each state's.
     const rows = try qkvRows(sc, m, ly, pa.h);
-    var heads: [region_rows]A = undefined;
-    for (states, heads[0..states.len], 0..) |st, *o, k| {
+    const heads = try m.gpa.alloc(A, states.len);
+    defer m.gpa.free(heads);
+    for (states, heads, 0..) |st, *o, k| {
         const window = @min(m.cfg.sliding_window, st.n);
         const keys = try st.ds[si].read(sc, st.n - window, st.n);
         const mine: Proj = if (states.len == 1) rows else .{ .q = try sc.slice(rows.q, 0, k * B, (k + 1) * B), .kv = try sc.slice(rows.kv, 0, k * B, (k + 1) * B), .qr = rows.qr };
         o.* = try dsparkHeads(sc, m, ly, mine, keys, st.n);
     }
-    const h = try abl.ablate(sc, m, try attnOutRoped(sc, m, ly, if (states.len == 1) heads[0] else try sc.concat(heads[0..states.len], 0)));
+    const ao = try attnOutRoped(sc, m, ly, if (states.len == 1) heads[0] else try sc.concat(heads, 0));
+    const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
     const pf = try hcExpandPreNorm(sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
     const y = try abl.ablate(sc, m, try moe(sc, m, li, pf.h, none));
     pre.* = pf.sp.pre;
@@ -7656,7 +8325,7 @@ pub fn dsparkBeginWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
 }
 
 /// The rollback anchors a verify chunk restores to.
-fn armVerify(st: *State, nl: usize) !void {
+pub fn armVerify(st: *State, nl: usize) !void {
     var v: Verify = .{
         .n0 = st.n,
         .comp_used = try st.gpa.alloc(usize, nl),
@@ -7726,7 +8395,7 @@ pub fn finishVerify(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: 
     defer st.dropVerify();
     const v = &st.verify.?;
     if (v.n0 + keep_n < st.n) try rollbackVerify(m, st, keep_n);
-    if (v.mh.ctx != null) try commitMain(&sc, m, st, try sc.slice(v.mh, 0, 0, keep_n), v.n0);
+    if (v.mh.ctx != null and keep_n > 0) try commitMain(&sc, m, st, try sc.slice(v.mh, 0, 0, keep_n), v.n0);
 }
 
 pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {
@@ -7736,16 +8405,29 @@ pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {
     }
 }
 
+const GreedyCap = struct { accepted: usize, next_token: u32 };
+
+/// Cuts an accepted greedy draft prefix before the first id in `stops` so the stop token stays
+/// pending as `next_token` and neither it nor any draft past it is committed into module state.
+fn capAcceptedOnStop(draft_ids: []const u32, accepted: usize, next_token: u32, stops: []const u32) GreedyCap {
+    for (draft_ids[1 .. 1 + accepted], 0..) |id, k| {
+        if (std.mem.indexOfScalar(u32, stops, id) != null) {
+            return .{ .accepted = k, .next_token = id };
+        }
+    }
+    return .{ .accepted = accepted, .next_token = next_token };
+}
+
 /// One greedy round: draft, verify, keep the longest prefix the trunk's own
-/// argmax agrees with, and the trunk's token after it.
-pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, accepted_cap: usize) !DsparkRound {
+/// argmax agrees with before any id in `stops`, and the trunk's token after it.
+pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, accepted_cap: usize, stops: []const u32) !DsparkRound {
     var d = try dsparkDraft(m, gpa, st, t1);
     defer d.deinit(gpa);
-    return dsparkRoundWith(m, gpa, st, t1, &d, accepted_cap);
+    return dsparkRoundWith(m, gpa, st, t1, &d, accepted_cap, stops);
 }
 
 /// `dsparkRound` over a given draft (a copied continuation).
-pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize) !DsparkRound {
+pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize, stops: []const u32) !DsparkRound {
     var pending = try dsparkBeginWith(m, gpa, st, t1, d);
     defer pending.deinit();
     var am = mlx.mlx_array_new();
@@ -7769,7 +8451,8 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     var accepted: usize = 0;
     while (accepted < pending.b and @as(u32, @intCast(best[accepted])) == d.ids[accepted + 1]) accepted += 1;
     accepted = @min(accepted, accepted_cap);
-    var r = try dsparkFinish(m, gpa, st, &pending, accepted, @intCast(best[accepted]));
+    const capped = capAcceptedOnStop(d.ids, accepted, @intCast(best[accepted]), stops);
+    var r = try dsparkFinish(m, gpa, st, &pending, capped.accepted, capped.next_token);
     r.phases.draft_ns = m.ds_draft_ns;
     dsparkObserve(m, r.phases);
     return r;
@@ -8122,7 +8805,7 @@ test "dsv41 fixture: DSpark rounds emit serial greedy; rollback and full accept 
     var partial: usize = 0;
     var emitted: [N]u32 = undefined;
     while (got < N) {
-        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1);
+        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1, &.{});
         defer r.deinit(gpa);
         @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
         got += r.tokens.len;
@@ -8200,7 +8883,7 @@ test "dsv41 fixture: full-width copy rounds emit serial greedy and leave serial 
         if (good < W) ids_c[good + 1] = (ids_c[good + 1] + 1) % @as(u32, @intCast(m.vocab));
         var copy: DsparkDraft = .{ .ids = ids_c, .len = W, .logits = &.{}, .confidence = &.{} };
         defer copy.deinit(gpa);
-        var r = try dsparkRoundWith(m, gpa, &st_d, tok, &copy, N);
+        var r = try dsparkRoundWith(m, gpa, &st_d, tok, &copy, N, &.{});
         defer r.deinit(gpa);
         try testing.expectEqual(@as(u32, @intCast(good)), r.accepted);
         @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
@@ -8208,7 +8891,7 @@ test "dsv41 fixture: full-width copy rounds emit serial greedy and leave serial 
         tok = r.next_token;
     }
     while (got < N) {
-        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1);
+        var r = try dsparkRound(m, gpa, &st_d, tok, N - got - 1, &.{});
         defer r.deinit(gpa);
         @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
         got += r.tokens.len;
@@ -8222,6 +8905,35 @@ test "dsv41 fixture: full-width copy rounds emit serial greedy and leave serial 
     var dd = try draftRows(m, gpa, &st_d, tok, true);
     defer dd.deinit(gpa);
     try expectRowsClose("draft after copy rounds", dd.logits, ds.logits, m.vocab);
+
+    // Stop-id cap: an accepted stop token becomes pending next_token without committing itself or later drafts.
+    var st_stop = try initState(m, gpa);
+    defer st_stop.deinit();
+    const first_stop = try logitsHost(m, &st_stop, prompt, .last);
+    const tok_stop = argmaxRow(first_stop);
+    gpa.free(first_stop);
+    const stop_entry = st_stop.n;
+    const ids_stop = try gpa.alloc(u32, W + 1);
+    ids_stop[0] = tok_stop;
+    @memcpy(ids_stop[1..], serial[1 .. W + 1]);
+    var copy_stop: DsparkDraft = .{ .ids = ids_stop, .len = W, .logits = &.{}, .confidence = &.{} };
+    defer copy_stop.deinit(gpa);
+    const stop_ids = [_]u32{serial[2]};
+    var r_stop = try dsparkRoundWith(m, gpa, &st_stop, tok_stop, &copy_stop, W, &stop_ids);
+    defer r_stop.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), r_stop.accepted);
+    try testing.expectEqualSlices(u32, serial[0..2], r_stop.tokens);
+    try testing.expectEqual(serial[2], r_stop.next_token);
+    try testing.expectEqual(stop_entry + 2, st_stop.n);
+}
+
+test "dsv41: capAcceptedOnStop stops before first EOS and leaves post-EOS drafts uncommitted" {
+    const ids = [_]u32{ 1, 5, 2, 7 };
+    const stops = [_]u32{2};
+    try testing.expectEqual(GreedyCap{ .accepted = 1, .next_token = 2 }, capAcceptedOnStop(&ids, 3, 6, &stops));
+    try testing.expectEqual(GreedyCap{ .accepted = 0, .next_token = 5 }, capAcceptedOnStop(&ids, 3, 6, &.{5}));
+    try testing.expectEqual(GreedyCap{ .accepted = 3, .next_token = 6 }, capAcceptedOnStop(&ids, 3, 6, &.{9}));
+    try testing.expectEqual(GreedyCap{ .accepted = 0, .next_token = 2 }, capAcceptedOnStop(&ids, 0, 2, &stops));
 }
 
 test "dsv41 fixture: verifies cut to any prefix, plain steps between rounds, emit serial greedy (DSV41_TINY)" {
@@ -8256,7 +8968,7 @@ test "dsv41 fixture: verifies cut to any prefix, plain steps between rounds, emi
             defer d.deinit(gpa);
             for (d.confidence) |c| try testing.expect(std.math.isFinite(c));
             d.len = @min(drafts, d.len);
-            var r = try dsparkRoundWith(m, gpa, &st_d, tok, &d, N - got - 1);
+            var r = try dsparkRoundWith(m, gpa, &st_d, tok, &d, N - got - 1, &.{});
             defer r.deinit(gpa);
             @memcpy(emitted[got .. got + r.tokens.len], r.tokens);
             got += r.tokens.len;
@@ -8475,7 +9187,7 @@ const FfnFixture = struct {
 };
 
 test "dsv41 ffn decode: the two kernels are no further from f32 truth than the composed path, every routed width, affine and mxfp8 shared" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const k = 6;
     const d = 512;
@@ -8678,7 +9390,7 @@ test "dsv41 ffn decode, GGUF experts: the two kernels are no further from f32 tr
 }
 
 test "dsv41 ffn prefill: the sorted-gather MoE with its activation and combine kernels is no further from f32 truth than the composed path at 2048 rows, every routed width" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const L = 2048;
     const k = 6;
@@ -8873,7 +9585,7 @@ test "dsv41 bench: one-token FFN as a dependent chain, composed vs kernels (DSV4
 }
 
 test "dsv41 topk: the kernel picks the k largest of each row in index order, ties to the lower index" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -8914,7 +9626,7 @@ test "dsv41 topk: the kernel picks the k largest of each row in index order, tie
 }
 
 test "dsv41 topk: a threadgroup the GPU refuses is halved until the kernel launches" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     var m: Dsv41Model = undefined;
     m.s = mlx.gpuStream();
@@ -8927,7 +9639,7 @@ test "dsv41 topk: a threadgroup the GPU refuses is halved until the kernel launc
 
 test "dsv41 index scores: the matrix kernel scores what the scalar kernel scores and picks its blocks, near-ties aside" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
@@ -9057,6 +9769,8 @@ test "dsv41 index_nax: NAX multi-row scorer matches idx_tile scores and top-K pi
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_tile_kernel);
     m.idx_nax_kernel = try buildIdxNaxKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_kernel.?);
+    m.idx_nax_wide_kernel = null;
+    m.idx_nax_wide_gather_kernel = null;
     m.topk_kernel = try buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, TOPK_SOURCE, TOPK_HEADER);
     m.topk_tg = 1024;
     defer _ = mlx.mlx_fast_metal_kernel_free(m.topk_kernel);
@@ -9130,8 +9844,495 @@ test "dsv41 index_nax: NAX multi-row scorer matches idx_tile scores and top-K pi
     try expectF32Eq(gpa, try indexScoresScalar(&sc, &m, fbs.q, fbs.keys, fbs.w, 0.01, 50, 2), try indexScores(&sc, &m, fbs.q, fbs.keys, fbs.w, 0.01, 50, 2));
 }
 
+test "dsv41 index_nax_wide: wide NAX scorer and candidate-block gather match idx_tile scores" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.idx_score_kernel = try buildIdxScoreKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_score_kernel);
+    m.idx_tile_kernel = try buildKernel("dsv41_index_tile", &IDX_INS, &.{"scores"}, IDX_TILE_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_tile_kernel);
+    m.idx_nax_kernel = try buildIdxNaxKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_kernel.?);
+    m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_kernel.?);
+    m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_gather_kernel.?);
+
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 29));
+
+    const Case = struct { L: usize, nb: usize, p0: usize, ratio: usize };
+    const cases = [_]Case{
+        .{ .L = 17, .nb = 5, .p0 = 0, .ratio = 2 },
+        .{ .L = 23, .nb = 31, .p0 = 1, .ratio = 1 },
+        .{ .L = 24, .nb = 32, .p0 = 0, .ratio = 1 },
+        .{ .L = 25, .nb = 33, .p0 = 10, .ratio = 2 },
+        .{ .L = 70, .nb = 130, .p0 = 37, .ratio = 2 },
+        .{ .L = 256, .nb = 4099, .p0 = 2000, .ratio = 2 },
+    };
+    const ws: f32 = 1.0 / @sqrt(@as(f32, 32 * 128));
+    for (cases) |cs| {
+        const in = try randIdxInputs(&sc, key, cs.L, cs.nb, 32, 128, .bfloat16, true);
+        try testing.expect(useIndexNaxWide(&m, sc.s, in.q, in.keys));
+        const want_a = try indexScoresTiled(&sc, &m, in.q, in.keys, in.w, ws, cs.p0, cs.ratio);
+        const wide_a = try indexScoresWideNax(&sc, &m, in.q, in.keys, in.w, ws, cs.p0, cs.ratio);
+        const disp_a = try indexScores(&sc, &m, in.q, in.keys, in.w, ws, cs.p0, cs.ratio);
+        const want = try hostF32(want_a);
+        defer gpa.free(want);
+        const wide = try hostF32(wide_a);
+        defer gpa.free(wide);
+        const disp = try hostF32(disp_a);
+        defer gpa.free(disp);
+        try testing.expectEqualSlices(f32, wide, disp);
+        for (want, wide) |w, v| {
+            if (std.math.isInf(w)) try testing.expectEqual(w, v) else try testing.expectApproxEqAbs(w, v, 1e-4 * @max(1.0, @abs(w)));
+        }
+    }
+
+    // Candidate-block gather parity against tiled scores masked to the same blocks (including -1 padding, partial last block, and ratio 2).
+    const bs: usize = 8;
+    for ([_]struct { L: usize, nb: usize, kb: usize, p0: usize, ratio: usize }{
+        .{ .L = 17, .nb = 67, .kb = 5, .p0 = 50, .ratio = 1 },
+        .{ .L = 20, .nb = 140, .kb = 12, .p0 = 100, .ratio = 2 },
+        .{ .L = 33, .nb = 520, .kb = 32, .p0 = 400, .ratio = 1 },
+    }) |gc| {
+        const in = try randIdxInputs(&sc, key, gc.L, gc.nb, 32, 128, .bfloat16, true);
+        const n_blocks = (gc.nb + bs - 1) / bs;
+        const blk_h = try gpa.alloc(i32, gc.L * gc.kb);
+        defer gpa.free(blk_h);
+        for (0..gc.L) |r| {
+            const keep = @min(gc.kb - 1, n_blocks);
+            for (0..gc.kb) |j| blk_h[r * gc.kb + j] = if (j < keep) @intCast((j * 2 + r) % n_blocks) else -1;
+            std.mem.sort(i32, blk_h[r * gc.kb ..][0..keep], {}, std.sort.asc(i32));
+        }
+        const blocks = try sc.ints(blk_h, &.{ ci(gc.L), ci(gc.kb) });
+        const full = try hostF32(try indexScoresTiled(&sc, &m, in.q, in.keys, in.w, ws, gc.p0, gc.ratio));
+        defer gpa.free(full);
+        const got = try hostF32(try indexScoresWideGatherNax(&sc, &m, in.q, in.keys, in.w, ws, gc.p0, gc.ratio, blocks, bs));
+        defer gpa.free(got);
+        const nc = gc.kb * bs;
+        try testing.expectEqual(gc.L * nc, got.len);
+        for (0..gc.L) |r| {
+            const seen = (gc.p0 + r + 1) / gc.ratio;
+            for (0..nc) |s| {
+                const b = blk_h[r * gc.kb + s / bs];
+                const raw = if (b < 0) gc.nb else @as(usize, @intCast(b)) * bs + s % bs;
+                const exp = if (b >= 0 and raw < seen and raw < gc.nb) full[r * gc.nb + raw] else -std.math.inf(f32);
+                const v = got[r * nc + s];
+                if (std.math.isInf(exp)) try testing.expectEqual(exp, v) else try testing.expectApproxEqAbs(exp, v, 1e-4 * @max(1.0, @abs(exp)));
+            }
+        }
+    }
+
+    // Overflowing positive block IDs must score -inf (never wrap to negative or 0) and mismatched blocks fail closed.
+    {
+        const ov_in = try randIdxInputs(&sc, key, 17, 64, 32, 128, .bfloat16, true);
+        var ov_blk: [17 * 2]i32 = undefined;
+        for (0..17) |r| {
+            ov_blk[r * 2] = 0x1FFFFFFF;
+            ov_blk[r * 2 + 1] = 0x20000000;
+        }
+        const ov_got = try hostF32(try indexScoresWideGatherNax(&sc, &m, ov_in.q, ov_in.keys, ov_in.w, ws, 50, 1, try sc.ints(&ov_blk, &.{ 17, 2 }), bs));
+        defer gpa.free(ov_got);
+        for (ov_got) |v| try testing.expectEqual(-std.math.inf(f32), v);
+        const bad_blocks = try sc.ints(ov_blk[0..16], &.{ 8, 2 });
+        try testing.expectError(error.Dsv41CandidateIds, indexScoresWideGatherNax(&sc, &m, ov_in.q, ov_in.keys, ov_in.w, ws, 50, 1, bad_blocks, bs));
+    }
+
+    // Non-release shapes and f16 keep idx_nax; float32 keeps idx_tile; narrow L keeps idx_score.
+    const f16_in = try randIdxInputs(&sc, key, 20, 100, 32, 128, .float16, false);
+    try testing.expect(!useIndexNaxWide(&m, sc.s, f16_in.q, f16_in.keys));
+    try testing.expect(useIndexNax(&m, sc.s, f16_in.q, f16_in.keys));
+    const small_in = try randIdxInputs(&sc, key, 20, 100, 8, 32, .bfloat16, false);
+    try testing.expect(!useIndexNaxWide(&m, sc.s, small_in.q, small_in.keys));
+    try testing.expect(useIndexNax(&m, sc.s, small_in.q, small_in.keys));
+    const narrow_in = try randIdxInputs(&sc, key, region_rows, 100, 32, 128, .bfloat16, false);
+    try testing.expect(!useIndexNaxWide(&m, sc.s, narrow_in.q, narrow_in.keys));
+    try testing.expect(!useIndexNaxWide(&m, sc.s, f16_in.q, try sc.zeros(&.{ 100, 64 }, .bfloat16)));
+}
+
+test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across tp sizes 2, 3, 4 and odd L" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const s = mlx.gpuStream();
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+
+    var m: Dsv41Model = .{
+        .gpa = gpa,
+        .s = s,
+        .cfg = .{},
+        .act = .bfloat16,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .n_layers = 2,
+        .vocab = 0,
+        .qat_off = true,
+        .rope_plain = .{ .fwd = none, .inv = none },
+        .rope_yarn = .{ .fwd = none, .inv = none },
+        .attn_dec_kernel = .{ .ctx = null },
+        .attn_split_kernel = .{ .ctx = null },
+        .attn_merge_kernel = .{ .ctx = null },
+        .attn_softmax_kernel = .{ .ctx = null },
+        .idx_score_kernel = try buildIdxScoreKernel(),
+        .idx_tile_kernel = try buildKernel("dsv41_index_tile", &IDX_INS, &.{"scores"}, IDX_TILE_SOURCE, ""),
+        .idx_nax_kernel = if (device.naxAvailable()) try buildIdxNaxKernel() else null,
+        .idx_nax_wide_kernel = if (device.naxAvailable()) try buildIdxNaxWideKernel() else null,
+        .idx_nax_wide_gather_kernel = if (device.naxAvailable()) try buildIdxNaxWideGatherKernel() else null,
+        .gate_kernel = .{ .ctx = null },
+        .topk_kernel = try buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, TOPK_SOURCE, TOPK_HEADER),
+        .dense_f32x_kernel = .{ .ctx = null },
+        .route_kernel = .{ .ctx = null },
+        .hc_mix_kernel = .{ .ctx = null },
+        .hc_norm_kernel = .{ .ctx = null },
+        .hc_stage_kernel = .{ .ctx = null },
+        .hc_stage_x_kernel = .{ .ctx = null },
+        .hc_split_kernel = .{ .ctx = null },
+        .rope_kernel = try buildKernel("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER),
+        .rope_tail_only_kernel = .{ .ctx = null },
+        .kv_row_kernel = .{ .ctx = null },
+        .engram_kernel = .{ .ctx = null },
+        .engram_abl_kernel = .{ .ctx = null },
+        .moe_gu_kernel = .{ .ctx = null },
+        .moe_dn_kernel = .{ .ctx = null },
+        .moe_act_kernel = .{ .ctx = null },
+        .moe_combine_kernel = .{ .ctx = null },
+    };
+    defer {
+        _ = mlx.mlx_fast_metal_kernel_free(m.idx_score_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(m.idx_tile_kernel);
+        if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        _ = mlx.mlx_fast_metal_kernel_free(m.topk_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(m.rope_kernel);
+    }
+
+    const d_in = 64;
+    const ih = 32;
+    const ihd = 128;
+    const k_top = 16;
+    const bs = 8;
+    const kb = 4;
+    const p0: usize = igroup.sp_auto_p0;
+    m.cfg.hidden_size = d_in;
+    m.cfg.dsv4_q_lora_rank = d_in;
+    m.cfg.dsv4_index_n_heads = ih;
+    m.cfg.dsv4_index_head_dim = ihd;
+    m.cfg.dsv4_index_topk = k_top;
+    m.cfg.dsv4_rope_head_dim = 64;
+    m.cfg.dsv41_kv_sources = 1 << 0;
+    m.cfg.dsv41_index_sources = (1 << 0) | (1 << 1);
+    m.cfg.dsv41_candidate_source = 0;
+    m.cfg.dsv41_candidate_block_size = bs;
+    m.cfg.dsv41_candidate_topk_blocks = kb;
+    m.cfg.dsv4_compress_ratios[0] = 1;
+    m.cfg.dsv4_compress_ratios[1] = 1;
+
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 41));
+    var periods_h: [32]f32 = undefined;
+    for (&periods_h, 0..) |*v, i| v.* = std.math.pow(f32, 10000.0, @as(f32, @floatFromInt(i)) / 32.0);
+    m.rope_yarn.fwd = try sc.keep(mlx.mlx_array_new_data(&periods_h, &[_]c_int{32}, 1, .float32));
+
+    var layers: [2]Layer = undefined;
+    for (&layers) |*ly| {
+        var wb = mlx.mlx_array_new();
+        var wp = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&wb, &[_]c_int{ ci(ih * ihd), ci(d_in) }, 2, .bfloat16, 0, 0.1, key, s));
+        try mlx.check(mlx.mlx_random_normal(&wp, &[_]c_int{ ci(ih), ci(d_in) }, 2, .bfloat16, 0, 0.1, key, s));
+        ly.* = undefined;
+        ly.ratio = 1;
+        ly.idx = .{
+            .wq_b = .{ .w = try sc.keep(wb) },
+            .weights_proj = .{ .w = try sc.keep(wp) },
+            .wk = null,
+            .k_norm = none,
+        };
+    }
+    m.layers = &layers;
+
+    const max_L: usize = 160;
+    const total_keys = p0 + max_L;
+    var idx_keys = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_normal(&idx_keys, &[_]c_int{ ci(total_keys), ci(ihd) }, 2, .bfloat16, 0, 1.0, key, s));
+    var lstates = [_]LState{
+        .{ .win = .{ .buf = none, .cap = 0, .width = 0 }, .idx_k = .{ .buf = try sc.keep(idx_keys), .used = total_keys, .cap = total_keys, .width = ihd, .dtype = .bfloat16 } },
+        .{ .win = .{ .buf = none, .cap = 0, .width = 0 } },
+    };
+    var st: State = .{ .gpa = gpa, .n = total_keys, .layers = &lstates };
+
+    // Independent oracle for wide gather pick reconstruction (blk * bs + off) against bool-masked full-scan scores.
+    if (m.idx_nax_wide_gather_kernel != null) {
+        const L_ora = 48;
+        const nb_ora = p0 + L_ora;
+        var h_ora_a = mlx.mlx_array_new();
+        var qr_ora_a = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&h_ora_a, &[_]c_int{ ci(L_ora), ci(d_in) }, 2, .bfloat16, 0, 1.0, key, s));
+        try mlx.check(mlx.mlx_random_normal(&qr_ora_a, &[_]c_int{ ci(L_ora), ci(d_in) }, 2, .bfloat16, 0, 1.0, key, s));
+        const h_ora = try sc.keep(h_ora_a);
+        const qr_ora = try sc.keep(qr_ora_a);
+
+        var sh_g: Shared = .{};
+        _ = try indexer(&sc, &m, &st, 0, &layers[0].idx.?, h_ora, qr_ora, p0, &sh_g);
+        try testing.expectEqual(mlx.mlx_dtype.int32, mlx.mlx_array_dtype(sh_g.cand));
+        const gather_picks = try hostI32(try indexer(&sc, &m, &st, 1, &layers[1].idx.?, h_ora, qr_ora, p0, &sh_g));
+        defer gpa.free(gather_picks);
+
+        const saved_gk = m.idx_nax_wide_gather_kernel;
+        m.idx_nax_wide_gather_kernel = null;
+        defer m.idx_nax_wide_gather_kernel = saved_gk;
+        var sh_b: Shared = .{};
+        _ = try indexer(&sc, &m, &st, 0, &layers[0].idx.?, h_ora, qr_ora, p0, &sh_b);
+        try testing.expectEqual(mlx.mlx_dtype.bool_, mlx.mlx_array_dtype(sh_b.cand));
+
+        const iw1 = &layers[1].idx.?;
+        const q1 = try ropeQat(&sc, &m, try sc.reshape(try iw1.wq_b.apply(&sc, qr_ora), &.{ ci(L_ora), ci(ih), ci(ihd) }), m.rope_yarn.fwd, try sc.i(ci(p0)), 1.0, .fp4_ue8m0, .float32);
+        const w1 = try rowLinear(&sc, &iw1.weights_proj, h_ora);
+        const wsc1: f32 = 1.0 / @sqrt(@as(f32, ihd)) / @sqrt(@as(f32, ih));
+        const keys_ora = try sc.keep(try st.layers[0].idx_k.?.view(nb_ora, s));
+        var full_s = try indexScores(&sc, &m, q1, keys_ora, w1, wsc1, p0, 1);
+        var rep_o = mlx.mlx_array_new();
+        const rep = try sc.res(mlx.mlx_repeat_axis(&rep_o, sh_b.cand, ci(bs), -1, s), &rep_o);
+        full_s = try sc.where(try sc.slice(rep, -1, 0, nb_ora), full_s, try sc.f(-std.math.inf(f32)));
+        const masked_scores = try hostF32(full_s);
+        defer gpa.free(masked_scores);
+        const sorted_buf = try gpa.alloc(f32, nb_ora);
+        defer gpa.free(sorted_buf);
+        for (0..L_ora) |r| {
+            const prow = gather_picks[r * k_top ..][0..k_top];
+            for (1..k_top) |j| try testing.expect(prow[j] > prow[j - 1]);
+            const srow = masked_scores[r * nb_ora ..][0..nb_ora];
+            @memcpy(sorted_buf, srow);
+            std.mem.sort(f32, sorted_buf, {}, std.sort.desc(f32));
+            const kth = sorted_buf[k_top - 1];
+            try testing.expect(std.math.isFinite(kth));
+            const tol = 1e-4 * @max(1.0, @abs(kth));
+            for (prow) |p| {
+                try testing.expect(p >= 0 and @as(usize, @intCast(p)) < p0 + r + 1);
+                try testing.expect(srow[@intCast(p)] >= kth - tol);
+            }
+        }
+    }
+
+    const Mock = struct {
+        const max_groups = 8;
+        var mode: enum { record, replay } = .record;
+        var expected_rows: [max_groups]?usize = @splat(null);
+        var recorded: [max_groups]A = @splat(none);
+        var replayed: [max_groups]A = @splat(none);
+        var call_idx: usize = 0;
+        var tp_size: usize = 1;
+
+        fn resetRecorded() void {
+            for (&recorded) |*x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x.*);
+                x.* = none;
+            };
+        }
+
+        fn gather(x: A) anyerror!A {
+            try testing.expect(call_idx < max_groups);
+            try testing.expectEqual(mlx.mlx_dtype.int32, mlx.mlx_array_dtype(x));
+            try testing.expectEqual(@as(usize, 2), mlx.getShape(x).len);
+            try testing.expectEqual(@as(usize, k_top), dim(x, 1));
+            const ci_idx = call_idx;
+            call_idx += 1;
+            if (expected_rows[ci_idx]) |er| try testing.expectEqual(er, dim(x, 0)) else expected_rows[ci_idx] = dim(x, 0);
+            if (mode == .record) {
+                var o = mlx.mlx_array_new();
+                _ = mlx.mlx_array_set(&o, x);
+                if (recorded[ci_idx].ctx != null) _ = mlx.mlx_array_free(recorded[ci_idx]);
+                recorded[ci_idx] = o;
+                // Return a dummy [tp_size * rows, k_top] tensor during per-rank recording.
+                var reps: [4]A = undefined;
+                for (reps[0..tp_size]) |*r| r.* = x;
+                const vec = mlx.mlx_vector_array_new_data(&reps, tp_size);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                var stacked = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, mlx.gpuStream()));
+                return stacked;
+            }
+            var o = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&o, replayed[ci_idx]);
+            return o;
+        }
+    };
+    clusterHooks().tp_gather = &Mock.gather;
+    defer {
+        clusterHooks().tp_gather = null;
+        Mock.resetRecorded();
+    }
+
+    // Covers aligned spans, consecutive padded spans (18/18/17), multi-group TP cuts (ig_g = 2),
+    // column padding (nb < k_top), partial trailing spans, and zero-row shards.
+    const Case = struct { L: usize, span: usize, tp_size: usize, exact: bool, p0_case: usize = p0, group_override: ?usize = null };
+    for ([_]Case{
+        .{ .L = 96, .span = 48, .tp_size = 2, .exact = true },
+        .{ .L = 159, .span = 53, .tp_size = 3, .exact = true },
+        .{ .L = 159, .span = 53, .tp_size = 3, .exact = true, .group_override = 2 },
+        .{ .L = 71, .span = 71, .tp_size = 3, .exact = true },
+        .{ .L = 75, .span = 75, .tp_size = 4, .exact = true },
+        .{ .L = 10, .span = 10, .tp_size = 2, .exact = true, .p0_case = 4 },
+        .{ .L = 59, .span = 24, .tp_size = 2, .exact = false },
+        .{ .L = 59, .span = 24, .tp_size = 3, .exact = false },
+        .{ .L = 59, .span = 24, .tp_size = 4, .exact = false },
+        .{ .L = 25, .span = 24, .tp_size = 4, .exact = false },
+    }) |cs| {
+        var h_arr = mlx.mlx_array_new();
+        var qr_arr = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&h_arr, &[_]c_int{ ci(cs.L), ci(d_in) }, 2, .bfloat16, 0, 1.0, key, s));
+        try mlx.check(mlx.mlx_random_normal(&qr_arr, &[_]c_int{ ci(cs.L), ci(d_in) }, 2, .bfloat16, 0, 1.0, key, s));
+        const h = try sc.keep(h_arr);
+        const qr = try sc.keep(qr_arr);
+        const n_spans = (cs.L + cs.span - 1) / cs.span;
+        m.tp = null;
+
+        // Unsharded reference on L0 (cand_source) and L1 (later index source) for exact cases only.
+        var ref_l0: [][]i32 = &.{};
+        defer {
+            for (ref_l0) |x| gpa.free(x);
+            if (ref_l0.len > 0) gpa.free(ref_l0);
+        }
+        var ref_l1: [][]i32 = &.{};
+        defer {
+            for (ref_l1) |x| gpa.free(x);
+            if (ref_l1.len > 0) gpa.free(ref_l1);
+        }
+        if (cs.exact) {
+            const ref_held = try gpa.alloc(A, n_spans * 4);
+            defer {
+                for (ref_held) |x| if (x.ctx != null) {
+                    _ = mlx.mlx_array_free(x);
+                };
+                gpa.free(ref_held);
+            }
+            @memset(ref_held, none);
+            const ref_sp = spansOf(ref_held, n_spans, 0, cs.span, cs.L, cs.p0_case);
+            ref_l0 = try gpa.alloc([]i32, n_spans);
+            @memset(ref_l0, &.{});
+            ref_l1 = try gpa.alloc([]i32, n_spans);
+            @memset(ref_l1, &.{});
+            for (0..n_spans) |k| {
+                const lo, const hi = ref_sp.bounds(k);
+                var sh: Shared = .{};
+                const p_l0 = try indexer(&sc, &m, &st, 0, &layers[0].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), cs.p0_case + lo, &sh);
+                ref_l0[k] = try hostI32(p_l0);
+                const p_l1 = try indexer(&sc, &m, &st, 1, &layers[1].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), cs.p0_case + lo, &sh);
+                ref_l1[k] = try hostI32(p_l1);
+            }
+        }
+
+        // Per-rank cand storage across L0 -> L1.
+        const rank_cands = try gpa.alloc(A, cs.tp_size * n_spans);
+        defer {
+            for (rank_cands) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+            gpa.free(rank_cands);
+        }
+        @memset(rank_cands, none);
+
+        for ([_]usize{ 0, 1 }) |li| {
+            Mock.expected_rows = @splat(null);
+            Mock.tp_size = cs.tp_size;
+            var mines: [Mock.max_groups][4]A = @splat(@splat(none));
+            defer for (&mines) |*grp| for (grp) |*x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x.*);
+            };
+            var n_groups: usize = 0;
+            for (0..cs.tp_size) |rank| {
+                const sp_held = try gpa.alloc(A, n_spans * 4);
+                defer {
+                    for (sp_held) |x| if (x.ctx != null) {
+                        _ = mlx.mlx_array_free(x);
+                    };
+                    gpa.free(sp_held);
+                }
+                @memset(sp_held, none);
+                const sp = spansOf(sp_held, n_spans, 0, cs.span, cs.L, cs.p0_case);
+                for (0..n_spans) |k| hold(&sp.cands[k], rank_cands[rank * n_spans + k]);
+                m.tp = .{ .rank = @intCast(rank), .size = @intCast(cs.tp_size) };
+                if (cs.p0_case >= igroup.sp_auto_p0) {
+                    const nax = device.naxAvailable();
+                    try testing.expectEqual(nax, spIndexFits(&m, &sp, li) != null);
+                    if (nax) {
+                        const saved_wk = m.idx_nax_wide_kernel;
+                        m.idx_nax_wide_kernel = null;
+                        defer m.idx_nax_wide_kernel = saved_wk;
+                        try testing.expect(spIndexFits(&m, &sp, li) == null);
+                    }
+                } else {
+                    try testing.expect(spIndexFits(&m, &sp, li) == null);
+                }
+                Mock.mode = .record;
+                Mock.call_idx = 0;
+                if (cs.group_override) |go|
+                    try spIndexSpansGrouped(&m, gpa, &st, &sp, li, h, qr, m.tp.?, go)
+                else
+                    try spIndexSpans(&m, gpa, &st, &sp, li, h, qr, m.tp.?);
+                if (rank == 0) n_groups = Mock.call_idx else try testing.expectEqual(n_groups, Mock.call_idx);
+                for (0..n_groups) |g| {
+                    mines[g][rank] = Mock.recorded[g];
+                    Mock.recorded[g] = none;
+                }
+                if (li == 0) {
+                    for (0..n_spans) |k| hold(&rank_cands[rank * n_spans + k], sp.cands[k]);
+                }
+            }
+            if (cs.group_override) |go| try testing.expectEqual((n_spans + go - 1) / go, n_groups);
+            // Replay real concatenated all_gather per group through spIndexSpans and verify unpacked sp.topks.
+            for (0..n_groups) |g| Mock.replayed[g] = try sc.concat(mines[g][0..cs.tp_size], 0);
+            const sp_held = try gpa.alloc(A, n_spans * 4);
+            defer {
+                for (sp_held) |x| if (x.ctx != null) {
+                    _ = mlx.mlx_array_free(x);
+                };
+                gpa.free(sp_held);
+            }
+            @memset(sp_held, none);
+            const sp = spansOf(sp_held, n_spans, 0, cs.span, cs.L, cs.p0_case);
+            for (0..n_spans) |k| hold(&sp.cands[k], rank_cands[k]);
+            m.tp = .{ .rank = 0, .size = @intCast(cs.tp_size) };
+            Mock.mode = .replay;
+            Mock.call_idx = 0;
+            if (cs.group_override) |go|
+                try spIndexSpansGrouped(&m, gpa, &st, &sp, li, h, qr, m.tp.?, go)
+            else
+                try spIndexSpans(&m, gpa, &st, &sp, li, h, qr, m.tp.?);
+            try testing.expectEqual(n_groups, Mock.call_idx);
+            const refs = if (li == 0) ref_l0 else ref_l1;
+            for (0..n_spans) |k| {
+                const lo, const hi = sp.bounds(k);
+                const kk = @min(@as(usize, k_top), cs.p0_case + hi);
+                const got = try hostI32(sp.topks[k]);
+                defer gpa.free(got);
+                try testing.expectEqual((hi - lo) * kk, got.len);
+                if (cs.exact) {
+                    try testing.expectEqualSlices(i32, refs[k], got);
+                } else {
+                    for (0..hi - lo) |r| {
+                        const visible = cs.p0_case + lo + r + 1;
+                        for (got[r * kk ..][0..kk]) |p| try testing.expect(p >= 0 and @as(usize, @intCast(p)) < visible);
+                    }
+                }
+            }
+        }
+    }
+    m.tp = null;
+}
+
 test "dsv41 decode attention: rows split across threadgroups give the one-threadgroup heads" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9172,7 +10373,7 @@ test "dsv41 decode attention: rows split across threadgroups give the one-thread
 
 test "dsv41 decode attention: the folded inverse rope is ropeTail of the heads, bit for bit" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9224,14 +10425,14 @@ test "dsv41 decode attention: the folded inverse rope is ropeTail of the heads, 
 
 test "dsv41 engram: the kernel writes the op chain's stream bit for bit, decode and prompt widths" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     var m: Dsv41Model = undefined;
     m.cfg = .{};
     m.cfg.dsv4_hc_mult = 4;
-    m.engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, "");
+    m.engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ENGRAM_HEADER);
     defer _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
@@ -9254,8 +10455,54 @@ test "dsv41 engram: the kernel writes the op chain's stream bit for bit, decode 
     };
 }
 
-test "dsv41 wide attention: the f16 core and the matrix-unit core give the f32 chain's heads at the release's span shape" {
+test "dsv41 engram: 928-thread group covers D=5120 in registers for both engram and engram_abl" {
+    try testing.expect(engramCachedInRegs(5120, 928));
+    try testing.expect(!engramCachedInRegs(7425, 928));
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.cfg.dsv4_hc_mult = 4;
+    m.cfg.hidden_size = 5120;
+    m.act = .bfloat16;
+    m.engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ENGRAM_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
+    m.engram_abl_kernel = try buildKernel("dsv41_engram_abl", &ENGRAM_ABL_INS, &.{"out"}, ENGRAM_ABL_SOURCE, ENGRAM_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.engram_abl_kernel);
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 19));
+    const L: usize = 4;
+    const d: usize = 5120;
+    var t: [4]A = undefined;
+    for ([_][]const c_int{ &.{ ci(L), 4, ci(d) }, &.{ ci(L), ci(5 * d) }, &.{ 4, ci(d) }, &.{ci(d)} }, [_]mlx.mlx_dtype{ .bfloat16, .bfloat16, .float32, .float32 }, &t) |sh, dt, *o| {
+        var r = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&r, sh.ptr, sh.len, dt, 0, 1, key, sc.s));
+        o.* = try sc.keep(r);
+    }
+    const cst = try engramCst(&sc, &m);
+    const want = try hostF32(try engramGateOps(&sc, &m, t[2], t[0], t[1]));
+    defer gpa.free(want);
+    const got = try hostF32(try engramGateLaunchTg(&sc, &m, m.engram_kernel, &.{ t[0], t[1], t[2], cst }, t[0], 928));
+    defer gpa.free(got);
+    for (want, got) |a, b| try testing.expectApproxEqAbs(a, b, 2e-2);
+
+    const dir_norm = try sc.op1(mlx.mlx_sqrt, try sc.sum(try sc.op1(mlx.mlx_square, t[3]), -1, true));
+    const dir = try sc.div(t[3], dir_norm);
+    const ab: abl.Ablation = .{ .r = dir, .col = try sc.reshape(dir, &.{ ci(d), 1 }), .s = try sc.f(0.75) };
+    m.ablation = ab;
+    const want_abl = try hostF32(try engramGateOps(&sc, &m, t[2], t[0], try abl.ablateValue(&sc, &m, t[1])));
+    defer gpa.free(want_abl);
+    const got_abl = try hostF32(try engramGateLaunchTg(&sc, &m, m.engram_abl_kernel, &.{ t[0], t[1], t[2], cst, ab.r, ab.s }, t[0], 928));
+    defer gpa.free(got_abl);
+    for (want_abl, got_abl) |a, b| try testing.expectApproxEqAbs(a, b, 2e-2);
+}
+
+test "dsv41 wide attention: the f16 core and the matrix-unit core give the f32 chain's heads at the release's span shape" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     // Bar: per (row, head) cosine, norm ratio and peak error against the f32 chain, both read in f32.
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
@@ -9512,7 +10759,7 @@ test "dsv41 state bytes: snapshots bill window, compressed and index capacities 
 }
 
 test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9550,7 +10797,7 @@ test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives
 }
 
 test "dsv41 kv row: a head-width row launches and is normed by its own rms on this GPU" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9588,7 +10835,7 @@ test "dsv41 kv row: a head-width row launches and is normed by its own rms on th
 
 test "dsv41 hc: a threadgroup the GPU refuses is halved until the kernels launch" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     var m: Dsv41Model = undefined;
     try hcTestModel(&m);
@@ -9603,7 +10850,7 @@ test "dsv41 hc: a threadgroup the GPU refuses is halved until the kernels launch
 
 test "dsv41 hc: a decode-width stage gives the wide path's mixes, split, norm and expanded stream bit for bit" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
@@ -9994,7 +11241,7 @@ test "dsv41 group: greedy DSpark group rounds against batched plain steps, by st
         for (0..rounds + warm) |r| {
             var drafts: [max_n]DsparkDraft = undefined;
             const t0 = iou.nowUsMonotonic(io);
-            try dsparkDraftBatched(m, gpa, ptrs[0..n], t1s[0..n], false, drafts[0..n]);
+            try dsparkDraftBatched(m, gpa, ptrs[0..n], gens[0..n], t1s[0..n], false, drafts[0..n]);
             defer for (drafts[0..n]) |*d| d.deinit(gpa);
             const t_d = iou.nowUsMonotonic(io);
             var chunks: [max_n][]const u32 = undefined;
@@ -10606,7 +11853,7 @@ test "dsv41 pair: DSpark on the host drafts what the whole model drafts, rollbac
         gpa.free(first);
         var got: usize = 0;
         while (got < N) {
-            var r = try dsparkRound(m, gpa, &st, tok, N - got - 1);
+            var r = try dsparkRound(m, gpa, &st, tok, N - got - 1, &.{});
             defer r.deinit(gpa);
             @memcpy(emitted[which][got .. got + r.tokens.len], r.tokens);
             got += r.tokens.len;
@@ -10688,6 +11935,7 @@ test "dsv41 tensor parallel: two ranks sum a bf16 part as it is, a wider part at
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     var m: Dsv41Model = undefined;
     m.tp = .{ .rank = 0, .size = 2 };
+    m.tp_sum = .auto;
     m.act = .bfloat16;
     const Seen = struct {
         var dt: mlx.mlx_dtype = .int8;
@@ -10707,12 +11955,146 @@ test "dsv41 tensor parallel: two ranks sum a bf16 part as it is, a wider part at
         try testing.expectEqual(dt, Seen.dt);
         try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(y));
     }
+    // Past two ranks every part sums in the activation dtype (JACCL accumulates in f32, one rounding); rank 0's
+    // plan can say f32, which widens every part at decode width.
+    m.tp = .{ .rank = 0, .size = 4 };
+    for ([_]TpSumMode{ .auto, .f32 }) |mode| for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+        m.tp_sum = mode;
+        const y = try tpSum(&sc, &m, try sc.zeros(&.{ 2, 64 }, dt));
+        try testing.expectEqual(if (mode == .f32) mlx.mlx_dtype.float32 else mlx.mlx_dtype.bfloat16, Seen.dt);
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(y));
+    };
+}
+
+test "dsv41 tp sum: unset is auto, a known mode passes, an unknown one refuses the load" {
+    try testing.expectEqual(TpSumMode.auto, try tpSumFrom(null));
+    try testing.expectEqual(TpSumMode.bf16, try tpSumFrom("bf16"));
+    try testing.expectEqual(TpSumMode.f32, try tpSumFrom("f32"));
+    try testing.expectError(error.DsvTpSumUnknown, tpSumFrom("off"));
+    try testing.expectError(error.DsvTpSumUnknown, tpSumFrom("fp32"));
 }
 
 test "dsv41 head: the 8-bit head is the default, MLX_SERVE_DSV41_HEAD8=0 keeps the head as the pack ships it" {
     try testing.expect(head8From(null));
     try testing.expect(head8From("1"));
     try testing.expect(!head8From("0"));
+}
+
+test "dsv41 vocab head: each tensor rank takes ceil(vocab / size) rows, the last rank what remains" {
+    // The release's 129280 rows: a quarter each at four ranks; at three the last part is two rows short.
+    const q = vocabRange(129280, 3, 4);
+    try testing.expectEqual([3]usize{ 96960, 129280, 32320 }, [3]usize{ q.lo, q.hi, q.rows });
+    const t3 = vocabRange(129280, 2, 3);
+    try testing.expectEqual([3]usize{ 86188, 129280, 43094 }, [3]usize{ t3.lo, t3.hi, t3.rows });
+}
+
+/// A model shell holding only what the LM head reads, its head loaded from its own weights map as `init` loads it.
+const HeadShell = struct {
+    m: Dsv41Model,
+    w: Weights,
+
+    fn init(sh: *HeadShell, head: A, norm: A, q8: bool) !void {
+        sh.w = Weights.init(testing.allocator);
+        var o = mlx.mlx_array_new();
+        _ = mlx.mlx_array_set(&o, head);
+        try sh.w.put("head.weight", o);
+        sh.m = undefined;
+        sh.m.gpa = testing.allocator;
+        sh.m.s = mlx.gpuStream();
+        sh.m.vocab = dim(head, 0);
+        sh.m.owned = .empty;
+        sh.m.cfg = .{};
+        sh.m.cfg.rms_norm_eps = 1e-6;
+        sh.m.norm = norm;
+        sh.m.head_part = null;
+        sh.m.quant = null;
+        sh.m.head = try getLin(&sh.m, &sh.w, dim(head, 1), "head", .{});
+        if (q8) sh.m.head = try quantizeLin(&sh.m, &sh.w, sh.m.head, 8, 64);
+    }
+
+    fn deinit(sh: *HeadShell) void {
+        for (sh.m.owned.items) |x| _ = mlx.mlx_array_free(x);
+        sh.m.owned.deinit(testing.allocator);
+        sh.w.deinit();
+    }
+};
+
+/// N(mean, sd) bf16 of `shape` from seed `seed`, evaluated (the scope frees it).
+fn bfRandom(sc: *Scope, seed: u64, shape: []const c_int, mean: f32, sd: f32) !A {
+    var k = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_key(&k, seed));
+    _ = try sc.keep(k);
+    var o = mlx.mlx_array_new();
+    const r = try sc.res(mlx.mlx_random_normal(&o, shape.ptr, shape.len, .bfloat16, mean, sd, k, sc.s), &o);
+    try mlx.check(mlx.mlx_array_eval(r));
+    return r;
+}
+
+test "dsv41 vocab head: every rank's rows of the head, gathered, give the whole head's logits bit for bit, dense and 8-bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    // Uneven at 2, 3 and 4 ranks, so the last rank's part is padded every time.
+    const V: usize = 1027;
+    const D: usize = 256;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const dense = try bfRandom(&sc, 7, &.{ ci(V), ci(D) }, 0, 0.05);
+    const norm = try bfRandom(&sc, 8, &.{ci(D)}, 1, 0.1);
+    const hs = try bfRandom(&sc, 9, &.{ 6, ci(D) }, 0, 1);
+    // The all-gather: every rank's part stacked on axis 0, the calling rank's own in its slot.
+    const Gather = struct {
+        var parts: [4]A = undefined;
+        var n: usize = 0;
+        var rank: usize = 0;
+        fn gather(x: A) anyerror!A {
+            var xs = parts;
+            xs[rank] = x;
+            const vec = mlx.mlx_vector_array_new_data(&xs, n);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, mlx.gpuStream()));
+            return o;
+        }
+    };
+    clusterHooks().tp_gather = &Gather.gather;
+    defer clusterHooks().tp_gather = null;
+    for ([_]bool{ false, true }) |q8| {
+        var whole: HeadShell = undefined;
+        try whole.init(dense, norm, q8);
+        defer whole.deinit();
+        for ([_]usize{ 2, 3, 4 }) |n| {
+            // Rank 0 cuts views of its whole head (quantized first, as `init` does); a worker cuts the dense rows and
+            // quantizes only those.
+            var ranks: [4]HeadShell = undefined;
+            var made: usize = 0;
+            defer for (ranks[0..made]) |*r| r.deinit();
+            for (ranks[0..n], 0..) |*r, i| {
+                try r.init(dense, norm, q8 and i == 0);
+                made += 1;
+                r.m.head_part = try headPart(&r.m, &r.w, r.m.head, .{ .rank = @intCast(i), .size = @intCast(n) }, i == 0, q8);
+                if (i != 0) r.m.head = .{ .w = none };
+                try testing.expectEqual(q8, r.m.head_part.?.lin.s.ctx != null);
+            }
+            Gather.n = n;
+            for ([_]usize{ 1, 6 }) |L| {
+                const h = try sc.slice(hs, 0, 0, L);
+                const want = try hostF32(try headLogits(&sc, &whole.m, h));
+                defer gpa.free(want);
+                try testing.expectEqual(L * V, want.len);
+                for (ranks[0..n], 0..) |*r, i| {
+                    Gather.parts[i] = try vocabPart(&sc, &r.m.head_part.?, try sc.rms(h, norm, whole.m.cfg.rms_norm_eps));
+                    // The gather carries the head's bf16 output: the f32 logits are only its widening.
+                    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(Gather.parts[i]));
+                }
+                for (ranks[0..n], 0..) |*r, i| {
+                    Gather.rank = i;
+                    const got = try hostF32(try headLogits(&sc, &r.m, h));
+                    defer gpa.free(got);
+                    try testing.expectEqualSlices(f32, want, got);
+                }
+            }
+        }
+    }
 }
 
 test "dsv41 clampedSwiglu: the SDK clamped SwiGLU in f32 gives the bytes the plugin's own chain recorded" {
@@ -10738,33 +12120,6 @@ test "dsv41 clampedSwiglu: the SDK clamped SwiGLU in f32 gives the bytes the plu
         const gb = @as([*]const u8, @ptrCast(mlx.mlx_array_data_bfloat16(got).?))[0 .. 2 * 64 * 96];
         try std.testing.expectEqual(want, std.hash.Wyhash.hash(0, gb));
     }
-}
-
-test "dsv41 moe_wt: the weighted activation is the promoted multiply then cast, bit for bit" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    var sc = Scope.init(std.testing.allocator, mlx.gpuStream());
-    defer sc.deinit();
-    const kern = try buildKernel("dsv41_moe_wt", &.{ "a", "wts" }, &.{"out"}, MOE_WT_SOURCE, "");
-    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
-    var key = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(key);
-    try mlx.check(mlx.mlx_random_key(&key, 0x3017));
-    var r = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(r);
-    const n = 77;
-    const inter = 2304;
-    try mlx.check(mlx.mlx_random_normal(&r, &[_]c_int{ n, 1, inter }, 3, .float32, 0.0, 3.0, key, sc.s));
-    const a = try sc.astype(r, .bfloat16);
-    var wr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wr);
-    try mlx.check(mlx.mlx_random_uniform(&wr, try sc.f(0.01), try sc.f(2.5), &[_]c_int{n}, 1, .float32, key, sc.s));
-    const got = try flatKernel(&sc, kern, &.{ a, wr }, &.{ n, 1, inter }, .bfloat16, n * inter, &.{.{ .name = "N", .v = inter }});
-    const want = try sc.astype(try sc.mul(a, try sc.reshape(wr, &.{ n, 1, 1 })), .bfloat16);
-    try mlx.check(mlx.mlx_array_eval(got));
-    try mlx.check(mlx.mlx_array_eval(want));
-    const gb = @as([*]const u8, @ptrCast(mlx.mlx_array_data_bfloat16(got).?))[0 .. 2 * n * inter];
-    const wb = @as([*]const u8, @ptrCast(mlx.mlx_array_data_bfloat16(want).?))[0 .. 2 * n * inter];
-    try std.testing.expectEqualSlices(u8, wb, gb);
 }
 
 fn testConfig(io: std.Io, dir: []const u8) !Config {

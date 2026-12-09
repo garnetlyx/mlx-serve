@@ -72,7 +72,14 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             .token_bytes = tokenBytes,
             .chat_template = chatTemplate,
             .render = render,
+            .context_for = contextFor,
         };
+
+        /// The session `open` asks for `o` (`askedContext`), before any open: the GGUF's header, no GPU.
+        fn contextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
+            out.* = askedContext(o, ggufMeta(abi.items(u8, o.model_dir)));
+            return .{};
+        }
 
         const State = struct {
             book: Book,
@@ -531,7 +538,10 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             const expanded = try expandImages(st, prompt, r.media);
             defer if (expanded) |x| gpa.free(x);
             const view = expanded orelse prompt;
-            if (view.len >= st.ctx) return error.ContextExceeded;
+            if (view.len >= st.ctx) {
+                r.refused = .{ view.len, st.ctx };
+                return error.PromptPastServedContext;
+            }
             const image_prefix = try st.image_cache.continues(st.engine, r.media);
             const kept = if (image_prefix) try keptReply(st, view, r.max_tokens) else null;
             defer if (kept) |k| gpa.free(k.tokens);
@@ -1189,7 +1199,7 @@ test "ds4 adapter: an image whose rows overflow the context fails the request by
     if (Fake.table.submit(e, 1, &req, c.sink()).code != .ok) return error.Refused;
     c.wait();
     try testing.expectEqual(Reason.failed, c.reason);
-    try testing.expectEqualStrings("ContextExceeded", c.why);
+    try testing.expectEqualStrings("PromptPastServedContext", c.why);
     try testing.expectEqual(@as(usize, 0), c.toks.items.len);
 }
 

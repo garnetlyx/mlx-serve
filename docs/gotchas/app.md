@@ -38,6 +38,11 @@ has no key window, and the policy flipped on `didBecomeKey`, which cannot fire. 
 then activates, synchronously; every window and panel goes through it (a cancelled picker falls back to `.accessory`).
 Guard: `AppActivationTests` (ordering + source audits for raw `openWindow(id:` / `panel.runModal()`).
 
+### An LSUIElement app's windows could not go full screen
+Defect: the green button offered no Full Screen and ⌃⌘F did nothing. Cause: SwiftUI gives an LSUIElement app's
+scenes `.auxiliary` + `.fullScreenAuxiliary`, and AppKit refuses those full screen even once the app is `.regular`.
+Fix: `.windowManagerRole(.principal)` on every resizable scene. Guard: a pin in `scripts/lint_pins.txt`.
+
 ### Two binaries in the app bundle
 Defect: "still doesn't work" after a rebuild. Cause: `MLXCore` and `mlx-serve` both live in the bundle. Fix: update
 them together.
@@ -470,3 +475,14 @@ canvases of 320x576 and below as white, and composites an untagged clip in a dif
 composition Rec. 709 did not change it). Fix: `CaptionBurner` composites the caption images per frame in
 `videoComposition(with:applyingCIFiltersWithHandler:)`, which keeps the source's colours at every size. Guard:
 `CaptionBurnerTests.testBurnDrawsTheCaptionAndKeepsTheAudio` measures the frame outside the caption against the source.
+
+## The sandbox guest lost files whose names differ only in case (#1409)
+
+Hermes failed to install in the Agent Sandbox: `Too many levels of symbolic links` on
+`terminfo/n/ncr260vt300wpp`. The guest's root filesystem was a folder on the Mac's own disk, served over virtiofs,
+and APFS folds case: ncurses' `N/` and `n/` directories are one folder there, so tar's upper-case alias
+`N/NCR260VT300WPP -> ../n/ncr260vt300wpp` replaced the entry it points at and became a link to itself (macOS's own
+ncurses stores those trees as `4e/` and `6e/` for this reason). Fix: the rootfs lives on a case-sensitive APFS sparse
+bundle the app mounts hidden at `~/.mlx-serve/sandbox/rootfs` (`CaseSensitiveVolume`); an existing guest moves onto it
+once, Reset detaches it before deleting. Guard: `CaseSensitiveVolumeTests` (the same tree fails on the host disk and
+holds on the volume).

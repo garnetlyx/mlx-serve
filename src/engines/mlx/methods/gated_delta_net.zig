@@ -73,15 +73,15 @@ pub fn gatedDeltaNetProjected(
     const kernel: c_int = @intCast(cfg.linear_conv_kernel_dim);
 
     // Projections: combined (qkvz+ba) or separate (qkv+z+a+b)
-    var qkv: mlx.mlx_array = undefined;
-    var z_proj: mlx.mlx_array = undefined;
+    var qkv: mlx.mlx_array = .{ .ctx = null };
+    var z_proj: mlx.mlx_array = .{ .ctx = null };
     // [qkv | z | a | b] from one joined matmul: the verify kernels read its columns in place.
     var in_all: mlx.mlx_array = .{ .ctx = null };
     defer if (in_all.ctx != null) {
         _ = mlx.mlx_array_free(in_all);
     };
-    var a_proj: mlx.mlx_array = undefined;
-    var b_proj: mlx.mlx_array = undefined;
+    var a_proj: mlx.mlx_array = .{ .ctx = null };
+    var b_proj: mlx.mlx_array = .{ .ctx = null };
     defer _ = mlx.mlx_array_free(qkv);
     defer _ = mlx.mlx_array_free(z_proj);
     defer _ = mlx.mlx_array_free(a_proj);
@@ -181,11 +181,29 @@ pub fn gatedDeltaNetProjected(
         try la.in.part(&a_proj, all, 2, self.s);
         try la.in.part(&b_proj, all, 3, self.s);
     } else {
-        const proj = try self.gdnProjMaybeAne(x, la, layer_idx, is_prefill, seq_len);
-        qkv = proj.qkv;
-        z_proj = proj.z;
-        a_proj = try self.qmatmul(x, la.a_w, la.a_s, la.a_b);
-        b_proj = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
+        if (la.in_qz.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
+            const qz = try self.qmatmul(x, la.in_qz.w, la.in_qz.s, la.in_qz.b);
+            defer _ = mlx.mlx_array_free(qz);
+            qkv = mlx.mlx_array_new();
+            z_proj = mlx.mlx_array_new();
+            try la.in_qz.part(&qkv, qz, 0, self.s);
+            try la.in_qz.part(&z_proj, qz, 1, self.s);
+        } else {
+            const proj = try self.gdnProjMaybeAne(x, la, layer_idx, is_prefill, seq_len);
+            qkv = proj.qkv;
+            z_proj = proj.z;
+        }
+        if (la.in_ab.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
+            const ab = try self.qmatmul(x, la.in_ab.w, la.in_ab.s, la.in_ab.b);
+            defer _ = mlx.mlx_array_free(ab);
+            a_proj = mlx.mlx_array_new();
+            b_proj = mlx.mlx_array_new();
+            try la.in_ab.part(&a_proj, ab, 0, self.s);
+            try la.in_ab.part(&b_proj, ab, 1, self.s);
+        } else {
+            a_proj = try self.qmatmul(x, la.a_w, la.a_s, la.a_b);
+            b_proj = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
+        }
     }
     // Scale scalars + the parameter-free rms_norm ones-weight (mlx-c
     // requires a non-empty weight) are cached on the Transformer — they

@@ -111,6 +111,9 @@ struct ImageGenSettings: Codable, Equatable {
     var negativePrompt: String = ""
     var promptHeight: Double = PromptEditorHeight.defaultHeight
     var showAdvanced: Bool = false
+    /// Per-step latent previews on the SSE stream. Default OFF: every step
+    /// solves for x0 and copies the latent to the CPU.
+    var livePreview: Bool = false
     var sourcePath: String? = nil
     var refPaths: [String] = []
     /// Style LoRAs (Advanced): sticky stack of adapter path + strength pairs.
@@ -216,6 +219,7 @@ extension ImageGenSettings {
             promptHeight = PromptEditorHeight.clamp(v)
         }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .showAdvanced) { showAdvanced = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .livePreview) { livePreview = v }
         sourcePath = try c.decodeIfPresent(String.self, forKey: .sourcePath)
         if let v = try c.decodeIfPresent([String].self, forKey: .refPaths) { refPaths = v }
     }
@@ -311,6 +315,10 @@ struct MusicGenSettings: Codable, Equatable {
     var coverStrength: Double = 1.0
     var coverNoiseStrength: Double = 0.0
     var trackClasses: [String] = []
+    /// HeartMuLa's sampler; nil = the server default.
+    var cfgScale: Double? = nil
+    var temperature: Double? = nil
+    var topK: Int? = nil
 
     private static let storageKey = "musicGenSettings"
 
@@ -370,6 +378,9 @@ extension MusicGenSettings {
         if let v = try c.decodeIfPresent(Double.self, forKey: .coverStrength) { coverStrength = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .coverNoiseStrength) { coverNoiseStrength = v }
         if let v = try c.decodeIfPresent([String].self, forKey: .trackClasses) { trackClasses = v }
+        cfgScale = try c.decodeIfPresent(Double.self, forKey: .cfgScale)
+        temperature = try c.decodeIfPresent(Double.self, forKey: .temperature)
+        topK = try c.decodeIfPresent(Int.self, forKey: .topK)
     }
 }
 

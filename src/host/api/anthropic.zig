@@ -11,6 +11,7 @@ const request_mod = @import("../../sdk/request/request.zig");
 const chat_mod = @import("../chat/chat.zig");
 const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const log = @import("../../sdk/util/log.zig");
+const responses_mod = @import("responses/model.zig");
 const pld_index = @import("../../sdk/spec/pld_index.zig");
 const MediaSpan = @import("../../sdk/kv/media_span.zig").MediaSpan;
 const model_registry_mod = @import("../registry/registry.zig");
@@ -23,6 +24,7 @@ const http_server = @import("../http/server.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const spec_gate_threshold = @import("request_options.zig").spec_gate_threshold;
+const recallGateExempts = @import("request_options.zig").recallGateExempts;
 const parseKvAttnExplicit = @import("request_options.zig").parseKvAttnExplicit;
 const resolveSampling = @import("sampling.zig").resolveSampling;
 const parseSuppressCjk = @import("sampling.zig").parseSuppressCjk;
@@ -149,6 +151,14 @@ pub fn anthropicStopReason(finish_reason: []const u8, matched_stop_seq: ?[]const
     return mapFinishToStopReason(finish_reason);
 }
 
+pub fn anthropicRunFinish(client_gone: bool, stopped: bool, engine_finish: []const u8) error{Shutdown}![]const u8 {
+    if (client_gone) return "client_disconnect";
+    if (stopped) return "stop";
+    // Only shutdown's cancelAllInFlight aborts a slot whose client is still connected.
+    if (std.mem.eql(u8, engine_finish, "abort")) return error.Shutdown;
+    return engine_finish;
+}
+
 /// Serialize a std.json.Value to JSON text, appending to buf.
 fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: std.json.Value) !void {
     switch (value) {
@@ -227,6 +237,12 @@ fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Arra
     return try buf.toOwnedSlice(allocator);
 }
 
+/// What this surface refuses in a body before it reads the model; the router answers it with no model loaded.
+pub fn messagesRejectReason(root: std.json.ObjectMap) ?[]const u8 {
+    const v = root.get("messages") orelse return "'messages' is required";
+    return if (v != .array) "'messages' must be an array" else null;
+}
+
 pub fn handleAnthropicMessages(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -274,14 +290,11 @@ pub fn handleAnthropicMessages(
     }
 
     // Parse messages array (required)
-    const messages_val = root.get("messages") orelse {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "'messages' is required", 400);
-        return;
-    };
-    if (messages_val != .array) {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "'messages' must be an array", 400);
+    if (messagesRejectReason(root)) |reason| {
+        try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
         return;
     }
+    const messages_val = root.get("messages").?;
 
     var messages = std.ArrayList(chat_mod.Message).empty;
     var image_decode_failed = false;
@@ -604,7 +617,7 @@ pub fn handleAnthropicMessages(
         return;
     };
     const request_effort = if (output_cfg.effort) |word| reasoningEffortFromWord(word, default_budget) else null;
-    const thinking = resolveThinking(gen, thinking_on, request_effort, config.defaultEnableThinking(root.get("tools") != null), default_budget);
+    const thinking = resolveThinking(gen, thinking_on, request_effort, config.defaultEnableThinking(chat_mod.declaresTools(root.get("tools"))), default_budget);
     var enable_thinking = thinking.enable;
     const effort_word: ?[]const u8 = if (thinking.effort) |cfg| cfg.effort else null;
     const reasoning_budget = forcedReasoningBudget(gen, budget_tokens orelse default_budget);
@@ -756,7 +769,13 @@ pub fn handleAnthropicMessages(
     if ((enable_pld and !pld_explicit_in_json) or (enable_drafter and !drafter_explicit_in_json)) {
         const score = pld_index.ngramRepeatScore(allocator, prompt_ids, 3) catch 1.0;
         if (score < spec_gate_threshold) {
-            if (enable_pld and !pld_explicit_in_json) {
+            // Recall exemption — same rule as the other surfaces: the record
+            // can draft what earlier requests wrote, invisible to the prompt's
+            // score; realized acceptance (yield gate + landing rates) governs, and only
+            // requests whose prompt tail the record actually holds are exempted
+            // (promptMayDraft): arming PLD otherwise pays its mode overhead for nothing.
+            const recall_armed = recallGateExempts(stream, lm.tokenizer, prompt_ids);
+            if (enable_pld and !pld_explicit_in_json and !recall_armed) {
                 log.info("  pld=disabled (ngram-score={d:.3} < gate threshold {d:.3})\n", .{ score, spec_gate_threshold });
                 enable_pld = false;
             }
@@ -780,7 +799,7 @@ pub fn handleAnthropicMessages(
     if (prompt_ids.len > effective_ctx) {
         log.warn("POST /v1/messages -> 400 (prompt {d} tokens exceeds ctx_size {d})\n", .{ prompt_ids.len, effective_ctx });
         countRejected();
-        var ovf_buf: [160]u8 = undefined;
+        var ovf_buf: @import("../http/errors.zig").OverflowBuf = undefined;
         try sendAnthropicError(allocator, stream, "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx), 400);
         return;
     }
@@ -797,6 +816,7 @@ pub fn handleAnthropicMessages(
     const eos_slice = config.eosTokenSlice();
     var sampling = request_mod.SamplingParams{
         .temperature = temperature,
+        .thinking_temperature = sampled.thinking_temperature,
         .top_p = top_p,
         .top_k = top_k,
         .min_p = min_p,
@@ -841,6 +861,7 @@ pub fn handleAnthropicMessages(
     defer if (think_bound) |tb| allocator.free(tb.forced);
     const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
+    if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
 
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);
@@ -920,7 +941,7 @@ fn handleAnthropicNonStreaming(
     // Speculative decoding dispatch — same `requestSpecModes` as
     // chat-completions (DFlash > MTP > drafter > PLD).
     const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
-    const use_mtp = spec.use_mtp;
+    const use_mtp = spec.use_mtp or spec.use_mtp_standby;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
 
@@ -943,15 +964,14 @@ fn handleAnthropicNonStreaming(
     // Apply stop sequences; remember WHICH one matched (Anthropic reports it
     // as stop_reason "stop_sequence" + the echoed `stop_sequence` field).
     var final_text: []const u8 = result.text;
-    var finish_reason = result.finish_reason;
     var matched_stop_seq: ?[]const u8 = null;
     const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto)) |cut| {
         final_text = result.text[0..cut.index];
-        finish_reason = "stop";
         matched_stop_seq = cut.matched;
     }
+    var finish_reason = try anthropicRunFinish(false, matched_stop_seq != null, result.finish_reason);
 
     // Merge re-opened mid-text thought channels into the leading block so the
     // split/parse below never leaks raw tags (Gemma 12B re-opens channels
@@ -1053,9 +1073,9 @@ fn handleAnthropicNonStreaming(
             }
 
             // Emit tool_use content blocks
-            for (tool_calls, 0..) |tc, i| {
+            for (tool_calls) |tc| {
                 if (block_count > 0) try content.append(allocator, ',');
-                const tc_id = try std.fmt.allocPrint(allocator, "toolu_{d}_{d}", .{ nowMs(stream.io), i });
+                const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
                 defer allocator.free(tc_id);
                 const esc_name = try jsonEscape(allocator, tc.name);
                 defer allocator.free(esc_name);
@@ -1163,4 +1183,12 @@ test "Anthropic errors without a reason preserve their existing body bytes" {
         "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"the prompt encodes to no tokens\"}}",
         body,
     );
+}
+
+test "anthropicRunFinish: a slot aborted under a connected client is a shutdown, other endings keep their reason" {
+    try std.testing.expectError(error.Shutdown, anthropicRunFinish(false, false, "abort"));
+    try std.testing.expectEqualStrings("client_disconnect", try anthropicRunFinish(true, false, "abort"));
+    try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, true, "abort"));
+    try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, false, "stop"));
+    try std.testing.expectEqualStrings("length", try anthropicRunFinish(false, false, "length"));
 }

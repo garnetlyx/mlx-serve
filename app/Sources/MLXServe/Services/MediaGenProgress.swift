@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Live state of an in-chat media generation.
@@ -97,6 +98,11 @@ enum MediaSSE {
         return Data(base64Encoded: b64)
     }
 
+    static func previewImage(_ ev: [String: Any]) -> NSImage? {
+        guard let data = previewJPEG(ev) else { return nil }
+        return NSImage(data: data)
+    }
+
     /// Readable label for the stage names the engines emit. An unknown stage is
     /// passed through verbatim — inventing a translation would mislabel it.
     static func stageLabel(_ stage: String) -> String {
@@ -107,7 +113,7 @@ enum MediaSSE {
         case "diffuse": return "Composing"
         case "decode":  return "Rendering audio"
         case "abc":      return "Writing the score"
-        case "semantic": return "Composing"
+        case "semantic", "song": return "Composing"
         case "nar":      return "Rendering"
         default:        return stage
         }

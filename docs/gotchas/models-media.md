@@ -34,11 +34,6 @@ an empty `vision_config`). Fix: `resolveWeightPrefix` re-points the config when 
 and the other nesting has weights (only between `model` and `language_model.model`, `.`-boundary match). When
 converters disagree about a name and config.json cannot settle it, probe the tensors.
 
-### A converter's container name: `mlp.experts` vs `mlp.switch_mlp` (hy_v3)
-Defect: every mlx-lm-converted Hy3 pack died with `MISSING WEIGHT: model.layers.1.mlp.experts.gate_proj.weight`.
-Cause: the binding hardcoded one converter's name. Fix: `hy3ExpertContainer` probes per layer. Guard:
-`hy3ExpertContainer resolves both mlx-lm switch_mlp and ox-ox experts naming`.
-
 ### A converter that keeps the HF module layout renames the router (Laguna oQ, #169)
 Defect: oQ Laguna packs died with `MISSING WEIGHT: …mlp.gate.weight`. Cause: poolside's build flattens the router to
 `mlp.gate.weight`; the oQ converter keeps HF's nested `mlp.gate.proj.weight` (the bias buffer never moves). Fix:
@@ -213,6 +208,51 @@ Defect: a collapsing checkpoint emitted `<|fim_hole|>`-class markers at temp 0. 
 true` tokens minus EOS ids minus specials the chat template uses (derived, never hardcoded; no template = off), sized
 to the logits (`unpadded_vocab_size`), riding `SamplingParams.suppress_mask` into both samplers and the stochastic
 verify; logprobs stay raw, so rank 1 may differ from the emitted token by design. `[suppress]` logs engagement.
+
+### A media placeholder the model sampled killed its session (Inkling 2)
+Defect: in 2 of 9 long pi sessions Inkling 2 Mini wrote its image placeholder `<|unused_200054|>` into its reasoning;
+pi sent the reasoning back, the prompt rendered 11 placeholders for 10 images, and every later request was a 400.
+Cause: the reserved mask exempts every special the chat template spells, and the template spells the placeholder; on
+replay only user, system and tool content had its control tokens marked as text, so the assistant's reasoning
+tokenized back to the placeholder id. Fix: `reservedOutputIds` reserves the declared placeholders
+(`ModelConfig.mediaPlaceholderIds`) whatever the template says, and `markUntrustedContent` marks them as text in an
+assistant's answer and in every reasoning (`ChatConfig.media_ids`), so a poisoned history recovers; a request whose
+attached items and rendered placeholders disagree still 400s. Guard: `reservedOutputIds: a media placeholder the
+template renders is never output`, `formatChat: a media placeholder spelled in an assistant's answer or reasoning
+stays text`, corpus `a media placeholder spelled in any turn's text or reasoning never renders as one`.
+
+### Inkling 2 thought at effort 0 for every client that named none
+Defect: a request without `reasoning_effort` or `enable_thinking` rendered "Thinking effort level: 0", so chat UIs and
+agents that never send an effort got the model's least reasoning. Cause: the plugin declared no thinking default, and
+unset means off; the release's template (and the HF launch post) default to high, 0.9. Fix: `inkling2/config.zig` sets
+`p.chat.thinking_default = .on`; an explicit `"none"` or `enable_thinking: false` still turns it off. Guard:
+`inkling2 served: a request that names no effort thinks, with or without tools`.
+
+### An outside plugin's images were refused as undecodable
+Defect: every image sent to a model an outside plugin served (an Inkling 2 pack on a CommunityServe plugin) answered
+400 "image could not be decoded" although the host decoded it. An outside plugin's media hooks had a contract of their
+own: `prepare` on the connection thread, its pixels as host bytes only (an array was refused as an undecodable image),
+a budget of 0, a tower read as `[1, rows, hidden]` only, and the host's own placeholder run. An in-tree plugin's ran on
+the inference thread with an array, the engine's pixel budget, a 2-D or 3-D tower and its own run. Code copied from an
+in-tree plugin compiled and failed only at serve; the same class was fixed plugin by plugin twice before. The in-tree
+side was broken too: DeepSeek-V4.1's `prepare` returns host bytes, which `PluginMedia.encode` never read, so its tower
+got no pixels on every image and the bytes leaked. Fix: one contract. Every plugin with media hooks takes the in-tree
+path (`applyMedia`, `PluginMedia`), whichever process loaded it and whichever config it asked for;
+`PluginMedia.encode` takes either carrier `MediaItem` declares and releases it once; the outside-only path is gone.
+Guard: `plugin media: pixels as an array or as host bytes reach the tower the same; ...`, `deepseek_v41 media: an
+image's host-byte pixels reach the tower through PluginMedia, ...`, `outside model plugin with media hooks takes the
+in-tree media path, asked or not`.
+
+### Transparent images reached Inkling 2 on white, and a WebP's alpha was dropped
+Defect: the host composited a transparent PNG onto white for every model, while Inkling 2's reference (mlx-lm's
+`_composite_alpha`) composites onto a 204/153 checkerboard of 8-pixel squares; a WebP decoded as RGB, its alpha
+dropped with no composite at all. Fix: `decodeRgbOwned` reads every format as RGBA, composites one way, and keeps the
+RGBA of an image that has transparency (`DecodedRgb.rgba`); it reaches the plugin as `MediaInput.rgba` (appended,
+`size`-checked) behind the RGB in `ImageData.pixels`, split by `pluginInput` (unit tests of a since-removed outside-only
+path passed while Inkling, in-tree, still saw white: a live run caught it). inkling2's `opaqueRgb` composites as the reference does. Guard: `decode: transparency composites onto white from a
+PNG and a WebP alike`, `decode: a plugin's transparent image carries its RGBA behind its RGB`, `pluginInput: an image's
+RGBA behind its RGB reaches the plugin as rgba`, `inkling2 media: an image with transparency is composited onto the
+reference's 8-pixel checkerboard`.
 
 ### `suppress_cjk` rides the reserved mask, and PLD's greedy verify skipped it
 Defect: PLD's greedy verify compared each draft with the raw argmax, so a masked id copied from the prompt was
@@ -523,6 +563,14 @@ verify row routes to K experts, so weight traffic grows with depth. Fix: the hyb
 norm; depth is 1 or 2; verify windows ≤ 8 rows ride the in-place expert path. Guard: `nextMtp on a Nemotron-H trunk
 emits the serial greedy stream`.
 
+### An adapted shared expert must leave the fused affine-4 MoE kernel
+Defect: a `--lora` on a Ling 3.0 pack's shared experts changed prefill but not one-row decode. Cause: the fused
+ungated affine-4 kernel (`moe.ungatedA4`) reads the shared expert's raw weights and never sees its LoRA refs. Fix:
+`ungatedA4` returns null for an adapted shared expert, so decode takes `sharedDown`, which adds them (not byte-equal
+to the kernel, so a zero-B adapter there is exact on prefill only). Likewise the kda_hybrid trunk's `Model.mm` adds a
+projection's refs itself, since it calls the quantized matmul directly.
+Guard: `bailing_hybrid lora` in `plugins/glm5_next/proof_test.zig`; `[L]` in `tests/test_text_lora.sh`.
+
 ### Nemotron-H: the fused add+norm path dropped the shared expert
 Defect: after the decode fusions, text degenerated after ~30 tokens with every kernel test green. Cause: the fused
 MoE-combine kept only the routed slots once the shared expert stopped riding the banks. Fix: the kernel takes the
@@ -585,7 +633,7 @@ Defect: `MiMo-V2.6-Flash-Sushi-2.3bpw` died in warmup on a bf16 `o_proj`; later 
 source shard still carries bf16 copies beside the affine triples and the loader kept the last listed; the heads were
 stored like the trunk (fused e4m3 QKV) and never converted. Fix: duplicated tensors load from the shard the index
 names (`indexOwners`; the loader resolves every duplicated `.weight` key against its shard headers, so this holds for
-any indexed pack); embed/head are dense by dtype; the heads get the trunk's QKV split and MLP decode. Guard: `indexOwners: the index names the shard…`, the smoke `mimo_v2_sushi.mtp` cell.
+any indexed pack); embed/head are dense by dtype; the heads get the trunk's QKV split and MLP decode. Guard: `indexOwners: the index names the shard…`.
 
 ### An abliteration fork's dense `o_proj` kept the trunk's retired quant pair
 Defect: `GLM-5.3-Flash-Sushi-2bpw-Abliterated` loaded 81.5 GB then 500'd every request: `[quantized_matmul] The weight
@@ -847,3 +895,20 @@ Nemotron-Transcribe packs carried the same layout. Cause: the scan resolves a du
 placement dropped any quant leaf whose weight's carrier was another shard; mlx-lm shards by size, so a leaf alone in the
 next shard is its pair's only copy. Fix: a leaf is a retired copy only when its own shard also carries its weight.
 Guard: `loadWeights keeps a quant triple the shards split, with no key duplicated` (valid and stale index).
+
+### Inkling 2 sent a quarter of 32 users to serial decode for padding it never pays
+Defect: past 16 users Inkling 2 Mini decodes plain in one batched group, and at 32 users throughput fell from 640 to
+~386 tok/s (Splash 511). Cause: the plugin left `Caps.batch_pads_kv` at its default `true`, so the engine's pad-waste
+cap read 32 short contexts (35..105 tokens, 1.8x "waste") and sent 8 slots through a serial forward each tick, though
+`attendSlots` reads each slot's own cache and pads nothing. Fix: the plugin declares `batch_pads_kv = false`, as
+GLM-5-Next does (636 tok/s at 32 users). Guard: `inkling2 config: a batched tick pads no KV`.
+
+### Ming-Image held its 30 GB of MoE experts twice
+Defect: the bf16 pack sat at 77.5 GB active after load against 47 GB of weights. Cause: the loader stacked each
+layer's 256 per-expert tensors into one bank through transposed views it built in the encoder's long-lived `Graph`;
+the map dropped the originals, but a view shares its source's buffer, so every expert stayed resident beside its
+bank. Fix: the views live in a child scope and only the stacked bank is kept. Guard: `ming_image llm: a stacked
+expert bank holds no reference to the per-expert tensors` (active memory flat across the stack and drop).
+
+### Qwen4-35B-A3B oQ8e answered every request with a 500
+Defect: binding a separately quantized output head through `trunk_weight` broke warmup and plain or speculative generation. Cause: the oQ8e head uses 8 bits and group size 128 in a group-64 pack. Without the input width the resolver cached 16 bits and group size 64, so the next projection failed in `quantized_matmul`. Fix: pass `hidden_size` when binding the head. Guard: `qwen4_exp trunk_weight: a head quantized away from the model default resolves its own bits and group`, `tests/test_qwen4_head_quant.sh`.

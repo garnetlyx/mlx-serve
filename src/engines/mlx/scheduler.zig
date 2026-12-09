@@ -47,7 +47,6 @@ const mtp_graft = @import("../../plugins/prism_hadamard_qwen35/mtp_graft.zig");
 const mtp_mod = @import("../../sdk/spec/mtp/mtp.zig");
 const ane_mod = @import("../../sdk/ane/offload.zig");
 const model_mod = @import("../../sdk/config/model.zig");
-const sushi_pack = @import("../../sdk/quant/exl3/sushi_pack.zig");
 const modelopt_pack = @import("../../sdk/quant/nvfp4/modelopt_pack.zig");
 const vision_mod = @import("vision_encoder.zig");
 const radio_vision = @import("../../plugins/nemotron_h/radio_vision.zig");
@@ -139,6 +138,7 @@ const mlxActiveBytes = @import("runtime/preflight.zig").mlxActiveBytes;
 const pleTableBill = @import("runtime/preflight.zig").pleTableBill;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
+const declineAccel = @import("runtime/preflight.zig").declineAccel;
 const ggufGateBytes = @import("runtime/preflight.zig").ggufGateBytes;
 pub const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
 
@@ -147,6 +147,8 @@ test {
     _ = @import("batching/tick.zig");
     _ = @import("batching/verdict.zig");
     _ = @import("cache/budget.zig");
+    _ = @import("cache/peer_wire.zig");
+    _ = @import("cache/peer_transfer.zig");
     _ = @import("commit.zig");
     _ = @import("decode.zig");
     _ = @import("finish.zig");
@@ -263,6 +265,7 @@ pub fn init(
         .warmup_full = params.warmup_full,
         .prefix_cache_capacity = params.prefix_cache_capacity,
         .prefix_cache_ram_enabled = params.prefix_cache_ram_enabled,
+        .memory_pressure = @import("cache/budget.zig").memoryPressureGauge(),
         .prefix_cache_mem_bytes = params.prefix_cache_mem_bytes,
         .prefix_cache_mem_resolver = if (params.prefix_cache_clamp) &@import("admission/hot_cache_plan.zig").prefixCacheMemForLoad else null,
         .prefix_cache_disk_bytes = params.prefix_cache_disk_bytes,
@@ -288,6 +291,8 @@ pub fn init(
         .drafter_path = params.drafter_dir,
         .hot_prefix_cache = null,
         .max_concurrent = cap,
+        .no_batched_decode = params.no_batched_decode,
+        .cache_transfer = params.cache_transfer,
         .force_batched = force_batched,
         .queue_mu = .init,
         .queue_cond = .init,
@@ -416,6 +421,22 @@ pub fn deinit(self: *Scheduler) void {
         req.done_mu.unlock(self.io);
     }
     self.embed_queue.deinit(self.allocator);
+    for (self.cache_export_queue.items) |req| {
+        req.done_mu.lockUncancelable(self.io);
+        if (req.error_name == null) req.error_name = "Shutdown";
+        req.done = true;
+        req.done_cond.broadcast(self.io);
+        req.done_mu.unlock(self.io);
+    }
+    self.cache_export_queue.deinit(self.allocator);
+    for (self.cache_import_queue.items) |req| {
+        req.done_mu.lockUncancelable(self.io);
+        if (req.error_name == null) req.error_name = "Shutdown";
+        req.done = true;
+        req.done_cond.broadcast(self.io);
+        req.done_mu.unlock(self.io);
+    }
+    self.cache_import_queue.deinit(self.allocator);
     // Phase D: signal any pending cold-load requesters that the
     // server is shutting down. They roll back their entry state and
     // free pre-loaded CPU resources.
@@ -461,6 +482,7 @@ pub fn deinit(self: *Scheduler) void {
             const entry = entry_ptr.*;
             if (entry.state == .ready or entry.state == .evicting) {
                 entry.unloadResident();
+                entry.state = .unloaded;
             }
         }
     }
@@ -894,7 +916,11 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const discovered_bytes = if (owned.gguf) |g| ggufGateBytes(entry.bytes_on_disk, g.disk_only_bytes) else entry.bytes_on_disk;
-    const resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
+    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
+    // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
+    if (validated_model_bytes) |billed| if (loadExceedsMemCap(gateEstimateBytes(0, billed, owned.config.num_hidden_layers, owned.config.hidden_size) + pleTableBill(self.io, owned.config, billed), self.registry.max_resident_mem)) {
+        if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;
+    };
     // A Neural Engine load holds int8 copies of the pack's 4- to 8-bit weights, and its KV.
     const ane_bytes: ?u64 = if (mlx_text and engines_served.aneWanted(owned.config, self.ane))
         engines_load.aneBytes(self.allocator, entry.path, self.ane_slots)
@@ -905,7 +931,6 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {
         self.registry.mutex.lockUncancelable(self.io);
-        errdefer self.registry.mutex.unlock(self.io); // bail on early returns
 
         // Wait out any concurrent .loading / .evicting state.
         wait_loop: while (true) {
@@ -943,7 +968,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // Estimate post-load bytes (see `gateEstimateBytes` for why a media
         // entry cannot be billed by its directory's size).
         const estimated: u64 = gateEstimateBytes(media_peak, gate_model_bytes, owned.config.num_hidden_layers, owned.config.hidden_size) +
-            pleTableBill(self.io, owned.config);
+            pleTableBill(self.io, owned.config, gate_model_bytes orelse 0);
 
         // Reserve this load's estimate BEFORE planning eviction, so a
         // concurrent loader sees the pending allocation in its own gate.
@@ -956,7 +981,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // (multi-victim). On failure — every other resident model is pinned
         // by an in-flight request — roll back and surface a 503 instead of
         // loading anyway and crashing.
-        const n = self.registry.planEvictionsLocked(entry.id, ds4_victim, &victims_buf, mlxActiveBytes()) orelse {
+        const n = self.registry.planEvictionsAfterUnloadsLocked(entry.id, ds4_victim, &victims_buf, mlxActiveBytes) orelse {
             // Name the numbers. A refusal that logs NOTHING sends the user
             // hunting for a concurrent request that does not exist: on an
             // idle server the cause is always the static cap (#126), and
@@ -1298,6 +1323,8 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (slot.sampling.constraint != null) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
     if (slot.sampling.penalized()) return .penalty;
+    // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
+    if (slot.ctx.adapter_id != 0) return .adapter;
     const cfg = slot.model.config orelse return .arch;
     // A DeepSeek-V4.1 model under MLX_SERVE_DSV41_EXACT=solo decodes every request alone: a batched row's bits depend
     // on its company, and the mode promises each request its solo plain decode's tokens.
@@ -1371,6 +1398,41 @@ test "a load refused for memory unloads idle models one at a time until it loads
     var c = Fake{ .fits_after = 0, .idle = 3 };
     try t.expectError(error.LoadFailed, loadAfterUnloadingIdle(u32, &c, Fake.failsOther, Fake.unloadOne));
     try t.expectEqual(@as(usize, 0), c.unloaded);
+}
+
+test "a load refused for memory leaves the registry unlocked and the entry unloaded" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"lfm2_vl\",\"auto_map\":{\"AutoModel\":\"modeling_d1.D1Model\"}}" });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var reg = try ModelRegistry.init(t.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    const busy = try reg.registerStub("busy", "busy", 1024);
+    reg.mutex.lockUncancelable(io);
+    reg.markReadyLocked(busy, 1024);
+    reg.mutex.unlock(io);
+    _ = busy.refcount.fetchAdd(1, .acq_rel);
+    defer _ = busy.refcount.fetchSub(1, .acq_rel);
+    const cold = try reg.registerStub("cold", path, null);
+
+    var sch: Scheduler = undefined;
+    sch.allocator = t.allocator;
+    sch.io = io;
+    sch.registry = reg;
+    sch.gguf_ctx_size = 0;
+    sch.mtp_enabled = false;
+    sch.ane = false;
+    sch.ane_slots = 0;
+
+    try t.expectError(error.NotEnoughMemory, ensureLoadedOnce(&sch, "cold"));
+    try t.expect(reg.mutex.state.load(.acquire) == .unlocked);
+    try t.expectEqual(model_registry_mod.LoadState.unloaded, cold.state);
+    try t.expectEqual(@as(u32, 0), cold.refcount.load(.acquire));
+    try t.expectEqual(@as(u64, 0), reg.reserved_bytes);
 }
 
 test "a live MTP slot never ticks regular, an unarmed one always does" {
