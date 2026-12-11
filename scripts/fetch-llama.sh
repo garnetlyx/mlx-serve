@@ -24,8 +24,8 @@
 # Bump LLAMA_TAG to upgrade; CI and local builds re-fetch automatically.
 set -euo pipefail
 
-# Release v1.1.0 is commit b12774; its tag ships no binaries, the build tag does.
-LLAMA_TAG="${LLAMA_TAG:-b12774}"
+# b13171 carries the `qwen4` pre-tokenizer type (from b12969) that Qwen4-35B-A3B GGUFs declare.
+LLAMA_TAG="${LLAMA_TAG:-b13171}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
