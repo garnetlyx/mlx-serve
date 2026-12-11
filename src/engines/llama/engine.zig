@@ -173,6 +173,11 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
         var learned: std.StringHashMapUnmanaged(Learned) = .empty;
         var learned_mutex: std.Io.Mutex = .init;
 
+        /// PURE: what a context's open added to the process, less the files its warm-up paged in (billed as files).
+        pub fn contextCost(added: u64, file_bytes: u64) u64 {
+            return added -| file_bytes;
+        }
+
         fn seqsOf(ctx: *B.LlamaContext) u32 {
             return @intCast(ctx.seqs.len);
         }
@@ -210,16 +215,23 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             gop.value_ptr.* = .{ .ctx = ctx, .bytes = bytes };
         }
 
-        /// The GGUF and what its context costs, as the scheduler's preflight bills it: the file, its sidecars and —
-        /// once this process opened it — the KV a context of `o.context` (else of the window last opened) allocates.
-        fn loadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+        /// The GGUF and its vision sidecar, as files.
+        fn fileBytesWithSidecars(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
             const path = abi.items(u8, o.model_dir);
             bytes.* = fileBytes(path);
             const settings = parseSettings(abi.items(u8, o.settings_json)) catch return .{ .code = .unsupported, .why = abi.span(u8, "InvalidSettings") };
             const vision = if (settings.vision) gguf_files.findVisionSidecar(io, gpa, path) else null;
             defer if (vision) |p| gpa.free(p);
             if (vision) |p| bytes.* +|= fileBytes(p);
-            bytes.* +|= learnedKv(learnedGet(path), o.context);
+            return .{};
+        }
+
+        /// The GGUF and what its context costs, as the scheduler's preflight bills it: the files and — once this
+        /// process opened it — the KV a context of `o.context` (else of the window last opened) allocates.
+        fn loadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+            const v = fileBytesWithSidecars(o, bytes);
+            if (v.code != .ok) return v;
+            bytes.* +|= learnedKv(learnedGet(abi.items(u8, o.model_dir)), o.context);
             return .{};
         }
 
@@ -257,12 +269,16 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                     continue;
                 };
             };
+            // The open's warm-up pages the weights in too; the files bill those, so the context is what is left.
+            var file_bytes: u64 = 0;
+            _ = fileBytesWithSidecars(o, &file_bytes);
             const after = footprint.bytes();
-            const kv_bytes = footprint.delta(before, after);
+            const added = footprint.delta(before, after);
+            const kv_bytes = contextCost(added, file_bytes);
             learnedPut(path, n_ctx, kv_bytes);
             if (before != null and after != null)
-                log.info("[llama] context of {d} tokens x {d} sequences added {d:.1} GB to the process (footprint {d:.1} GB before, {d:.1} GB after)\n", .{
-                    n_ctx, seqsOf(ctx), gb(kv_bytes), gb(before.?), gb(after.?),
+                log.info("[llama] context of {d} tokens x {d} sequences: {d:.1} GB of it beside the {d:.1} GB of files (process footprint {d:.1} -> {d:.1} GB)\n", .{
+                    n_ctx, seqsOf(ctx), gb(kv_bytes), gb(file_bytes), gb(before.?), gb(after.?),
                 });
             errdefer ctx.free();
             const opened = .{ .engine = engine, .ctx = ctx };
@@ -281,8 +297,6 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                 try gpa.alloc(i32, 0);
             errdefer gpa.free(image_marker);
             if (opened.engine.hasVision() and image_marker.len == 0) return error.InvalidImageMarker;
-            var file_bytes: u64 = 0;
-            _ = loadBytes(o, &file_bytes);
             st.* = .{
                 .book = .{ .gpa = gpa, .max_waiting = @max(o.max_concurrent, 1) },
                 .engine = opened.engine,

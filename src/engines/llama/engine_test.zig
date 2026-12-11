@@ -291,6 +291,9 @@ test "llama adapter: what an open measured bills the next one's window, by ratio
     try testing.expectEqual(@as(u64, 96 << 30), Fake.learnedKv(.{ .ctx = 262_144, .bytes = 48 << 30 }, 524_288));
     // No window asked: the one measured.
     try testing.expectEqual(@as(u64, 48 << 30), Fake.learnedKv(.{ .ctx = 262_144, .bytes = 48 << 30 }, 0));
+    // An open's footprint delta carries the weights its warm-up paged in; the files bill those.
+    try testing.expectEqual(@as(u64, 31 << 30), Fake.contextCost(73 << 30, 42 << 30));
+    try testing.expectEqual(@as(u64, 0), Fake.contextCost(8 << 30, 42 << 30));
 }
 
 test "llama adapter: an EOG id ends a request unemitted; a follow-up reuses its sequence's prefix; Info" {
