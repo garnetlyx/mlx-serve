@@ -23,6 +23,7 @@ pub extern fn mlx_llama_close(e: ?*Engine) void;
 pub extern fn mlx_llama_eos_token(e: *Engine) i32;
 pub extern fn mlx_llama_is_eog(e: *Engine, token: i32) bool;
 pub extern fn mlx_llama_n_vocab(e: *Engine) i32;
+pub extern fn mlx_llama_n_ctx_train(e: *Engine) i32;
 pub extern fn mlx_llama_has_mtp(e: *Engine) bool;
 
 pub extern fn mlx_llama_tokenize(

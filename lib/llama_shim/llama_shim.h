@@ -41,6 +41,7 @@ void mlx_llama_close(mlx_llama_engine *e);
 int32_t mlx_llama_eos_token(mlx_llama_engine *e);
 bool    mlx_llama_is_eog(mlx_llama_engine *e, int32_t token); // EOS or any end-of-generation token
 int32_t mlx_llama_n_vocab(mlx_llama_engine *e);
+int32_t mlx_llama_n_ctx_train(mlx_llama_engine *e); // the window the GGUF was trained for
 // True when an MTP head is loaded (the sidecar, or the trunk's own heads).
 bool    mlx_llama_has_mtp(mlx_llama_engine *e);
 

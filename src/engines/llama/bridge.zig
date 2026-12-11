@@ -138,6 +138,11 @@ pub const LlamaEngine = struct {
         return ffi.mlx_llama_n_vocab(self.handle);
     }
 
+    /// The window the GGUF was trained for: what a context opens when the host names none.
+    pub fn nCtxTrain(self: *LlamaEngine) i32 {
+        return ffi.mlx_llama_n_ctx_train(self.handle);
+    }
+
     /// An MTP head is loaded (the sidecar, or the trunk's own heads).
     pub fn hasMtp(self: *LlamaEngine) bool {
         return ffi.mlx_llama_has_mtp(self.handle);

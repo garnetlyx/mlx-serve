@@ -2,7 +2,8 @@
 //! model, decoded together on the adapter's own thread; requests past the free sequences wait in submit order.
 //!
 //! `Open.model_dir` names the `.gguf` file (a split GGUF's first shard); `settings_json` is `load.Settings`;
-//! `Open.context` is each sequence's context (0: 8192, the scheduler's default). The host renders the GGUF's chat
+//! `Open.context` is each sequence's context — the window the host decided, else the GGUF's trained window — and one
+//! that does not allocate halves until it does, `Info` naming what opened. The host renders the GGUF's chat
 //! template (`chat_template`) and tokenizes through `tokenize`, whose `specials` adds the model's BOS. Penalties,
 //! logit bias and logprobs run on the sequence's own logits row before the shim's sampler draws from it (such
 //! requests take no MTP round); grammar, the think budget and the tool gate are refused by name.
@@ -25,12 +26,13 @@ const Reason = book_mod.Reason;
 const io = book_mod.io;
 
 const bridge = @import("bridge.zig");
+const footprint = @import("footprint.zig");
 
 /// The table the host loads for llama.cpp (`host/engines/served.table`: builds that carry it).
 pub const table = Adapter(bridge, std.heap.smp_allocator).table;
 
-/// The context a sequence gets when the host names none.
-pub const default_context: u32 = 8192;
+/// The smallest window `open` falls back to once an allocation fails: one every GGUF serves.
+pub const min_context: u32 = 8192;
 
 /// Every GGUF whose header does not route to ds4 (`engine_pick.preferredEngine`).
 pub fn probe(model_dir: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
@@ -70,9 +72,18 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             .context_for = contextFor,
         };
 
-        /// The sequence `open` gives `o`, before any open.
+        /// The sequence `open` gives `o`, before any open: the host's number, else the GGUF's trained window — what
+        /// its load asks for. The engine has no limit of its own; a window that does not allocate halves at the open
+        /// and `Info` names what opened.
         fn contextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
-            out.* = if (o.context > 0) o.context else default_context;
+            out.* = o.context;
+            if (out.* > 0) return .{};
+            const dir = abi.items(u8, o.model_dir);
+            const file = gguf_files.resolveGgufFile(io, gpa, dir) catch return .{ .code = .unsupported, .why = abi.span(u8, "NotAGguf") };
+            defer gpa.free(file);
+            var info = engine_pick.readFromFile(io, gpa, file) catch return .{ .code = .unsupported, .why = abi.span(u8, "NotAGguf") };
+            defer info.deinit(gpa);
+            out.* = info.context_length;
             return .{};
         }
 
@@ -85,9 +96,11 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             eos: []u32,
             tokens: TokenTable,
             file_bytes: u64,
+            /// What the context's allocation added to the process (measured at the open; llama.cpp reports no size).
+            kv_bytes: u64 = 0,
             thread: std.Thread = undefined,
             batched_logged: bool = false,
-            startup_buf: [96]u8 = undefined,
+            startup_buf: [160]u8 = undefined,
         };
 
         /// A request decoding on a sequence: the token it drew last round, not yet emitted nor fed, with its logprob
@@ -152,7 +165,45 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             return st.size;
         }
 
-        /// The GGUF, as the scheduler's preflight bills it: llama.cpp does not expose its KV ahead of a context.
+        /// What an open measured for a GGUF this process: its context's bytes at `ctx`, so a later bill of the same
+        /// file counts the KV it is about to allocate. Keyed by the model path.
+        const Learned = struct { ctx: u32, bytes: u64 };
+        /// Process-lifetime memory: the table outlives every engine and their allocators.
+        const cache_alloc = std.heap.c_allocator;
+        var learned: std.StringHashMapUnmanaged(Learned) = .empty;
+        var learned_mutex: std.Io.Mutex = .init;
+
+        /// PURE: the KV a context of `ctx` tokens costs a GGUF whose context of `l.ctx` tokens cost `l.bytes`
+        /// (linear in the window; a bill for the same window is the measured number itself). None: 0.
+        pub fn learnedKv(l: ?Learned, ctx: u32) u64 {
+            const v = l orelse return 0;
+            if (v.ctx == 0) return 0;
+            const asked: u64 = if (ctx > 0) ctx else v.ctx;
+            if (asked == v.ctx) return v.bytes;
+            return @intCast(@min(@as(u128, v.bytes) * asked / v.ctx, std.math.maxInt(u64)));
+        }
+
+        fn learnedGet(path: []const u8) ?Learned {
+            learned_mutex.lockUncancelable(io);
+            defer learned_mutex.unlock(io);
+            return learned.get(path);
+        }
+
+        fn learnedPut(path: []const u8, ctx: u32, bytes: u64) void {
+            learned_mutex.lockUncancelable(io);
+            defer learned_mutex.unlock(io);
+            const gop = learned.getOrPut(cache_alloc, path) catch return;
+            if (!gop.found_existing) {
+                gop.key_ptr.* = cache_alloc.dupe(u8, path) catch {
+                    _ = learned.remove(path);
+                    return;
+                };
+            }
+            gop.value_ptr.* = .{ .ctx = ctx, .bytes = bytes };
+        }
+
+        /// The GGUF and what its context costs, as the scheduler's preflight bills it: the file, its sidecars and —
+        /// once this process opened it — the KV a context of `o.context` (else of the window last opened) allocates.
         fn loadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
             const path = abi.items(u8, o.model_dir);
             bytes.* = fileBytes(path);
@@ -160,6 +211,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             const vision = if (settings.vision) gguf_files.findVisionSidecar(io, gpa, path) else null;
             defer if (vision) |p| gpa.free(p);
             if (vision) |p| bytes.* +|= fileBytes(p);
+            bytes.* +|= learnedKv(learnedGet(path), o.context);
             return .{};
         }
 
@@ -180,10 +232,27 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
         fn openOrError(o: *const abi.Open, info: *abi.Info) !*State {
             const path = abi.items(u8, o.model_dir);
             const settings = parseSettings(abi.items(u8, o.settings_json)) catch return error.InvalidSettings;
-            const n_ctx = if (o.context > 0) o.context else default_context;
-            const opened = try load.open(B, io, gpa, path, settings, n_ctx);
-            errdefer opened.engine.close();
-            errdefer opened.ctx.free();
+            const engine = try load.openEngine(B, io, gpa, path, settings);
+            errdefer engine.close();
+            // The window: the host's number, else the GGUF's trained window. One whose context does not allocate
+            // halves until it does, on the weights already loaded; the number that opened is what `Info` reports.
+            const trained: u32 = @intCast(@max(engine.nCtxTrain(), 0));
+            const asked: u32 = if (o.context > 0) o.context else if (trained > 0) trained else min_context;
+            var n_ctx = asked;
+            const before = footprint.bytes();
+            const ctx = while (true) {
+                break load.openContext(B, engine, settings, n_ctx) catch |err| {
+                    if (n_ctx <= min_context) return err;
+                    const next = @max(min_context, n_ctx / 2);
+                    log.warn("[llama] a context of {d} tokens did not allocate ({s}); opening {d}\n", .{ n_ctx, @errorName(err), next });
+                    n_ctx = next;
+                    continue;
+                };
+            };
+            const kv_bytes = footprint.delta(before, footprint.bytes());
+            learnedPut(path, n_ctx, kv_bytes);
+            errdefer ctx.free();
+            const opened = .{ .engine = engine, .ctx = ctx };
             const vocab: usize = @intCast(@max(opened.engine.nVocab(), 0));
             var eos: std.ArrayList(u32) = .empty;
             errdefer eos.deinit(gpa);
@@ -219,10 +288,13 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                 .eos = try eos.toOwnedSlice(gpa),
                 .tokens = tokens,
                 .file_bytes = file_bytes,
+                .kv_bytes = kv_bytes,
             };
             errdefer gpa.free(st.eos);
             st.thread = try std.Thread.spawn(.{}, work, .{st});
-            const startup = std.fmt.bufPrint(&st.startup_buf, "llama.cpp: {d} sequences x {d} tokens, {d} MTP drafts", .{ seqs, n_ctx, opened.ctx.mtpDrafts() }) catch "";
+            var clamp_buf: [64]u8 = undefined;
+            const clamped = if (n_ctx < asked) std.fmt.bufPrint(&clamp_buf, " (asked {d}: no allocation)", .{asked}) catch "" else "";
+            const startup = std.fmt.bufPrint(&st.startup_buf, "llama.cpp: {d} sequences x {d} tokens{s}, {d} MTP drafts", .{ seqs, n_ctx, clamped, opened.ctx.mtpDrafts() }) catch "";
             info.* = .{
                 .name = abi.span(u8, "llama.cpp"),
                 .version = abi.span(u8, build_options.llama_tag),
@@ -267,10 +339,12 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             state(e).book.status(out);
         }
 
-        /// What props has always shown for llama.cpp: the GGUF (its allocations sit outside MLX, KV unexposed).
+        /// What the engine holds: the GGUF with its sidecars and its context. llama.cpp's allocations sit outside
+        /// MLX's counters and it reports no size, so the context is what its open added to the process.
         fn memory(e: *anyopaque, out: *abi.Memory) callconv(.c) void {
             const st = state(e);
-            out.* = .{ .active = st.file_bytes, .cache = 0, .peak = st.file_bytes };
+            const total = st.file_bytes + st.kv_bytes;
+            out.* = .{ .active = total, .cache = 0, .peak = total };
         }
 
         fn tokenizePrompt(st: *State, text: []const u8, specials: bool) ![]i32 {
@@ -441,4 +515,5 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
 
 test {
     _ = @import("engine_test.zig");
+    _ = footprint;
 }

@@ -3,7 +3,7 @@ const std = @import("std");
 const engine = @import("engine.zig");
 const Adapter = engine.Adapter;
 const probe = engine.probe;
-const default_context = engine.default_context;
+const min_context = engine.min_context;
 const env = @import("../../env.zig");
 const build_options = @import("build_options");
 const abi = @import("../../abi/engine.zig");
@@ -35,6 +35,12 @@ const FakeBridge = struct {
     pub const Image = struct { at: u32, width: u32, height: u32, pixels: []const u8 };
     pub const LlamaEngine = struct {
         vision: bool = false,
+        trained: i32 = 1_048_576,
+        /// Contexts asked above this do not allocate (0: every one does).
+        var fail_above: i32 = 0;
+        pub fn nCtxTrain(e: *LlamaEngine) i32 {
+            return e.trained;
+        }
         pub fn attachVision(e: *LlamaEngine, _: []const u8) !void {
             e.vision = true;
         }
@@ -74,16 +80,18 @@ const FakeBridge = struct {
             return "{{ messages }}";
         }
         pub fn createContext(_: *LlamaEngine, opts: bridge.ContextOptions) !*LlamaContext {
+            if (fail_above > 0 and opts.ctx_size > fail_above) return Error.SessionCreateFailed;
             const c = try testing.allocator.create(LlamaContext);
             const seqs = try testing.allocator.alloc(LlamaSeq, opts.n_seq);
             for (seqs) |*s| s.* = .{};
-            c.* = .{ .seqs = seqs, .drafts = opts.mtp_drafts };
+            c.* = .{ .seqs = seqs, .drafts = opts.mtp_drafts, .ctx_size = opts.ctx_size };
             return c;
         }
     };
     pub const LlamaContext = struct {
         seqs: []LlamaSeq,
         drafts: u32,
+        ctx_size: i32 = 0,
         pub fn free(c: *LlamaContext) void {
             for (c.seqs) |*s| s.resident.deinit(testing.allocator);
             testing.allocator.free(c.seqs);
@@ -154,7 +162,11 @@ const Fake = Adapter(FakeBridge, testing.allocator);
 
 /// A file whose GGUF header routes to llama.cpp, in `tmp`; returns its absolute path in `buf`.
 fn llamaGguf(tmp: *std.testing.TmpDir, buf: []u8) ![]const u8 {
-    const header = try engine_pick.buildHeader(testing.allocator, &.{.{ .key = "general.architecture", .value = .{ .str = "qwen3" } }});
+    // The trained window the fake engine opens with no host number.
+    const header = try engine_pick.buildHeader(testing.allocator, &.{
+        .{ .key = "general.architecture", .value = .{ .str = "qwen3" } },
+        .{ .key = "qwen3.context_length", .value = .{ .u32_v = 1_048_576 } },
+    });
     defer testing.allocator.free(header);
     try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = header });
     var root: [std.fs.max_path_bytes]u8 = undefined;
@@ -225,6 +237,62 @@ fn openFake(path: []const u8, settings: []const u8, info: *abi.Info) !*anyopaque
     return Fake.table.open(&o, info, &v) orelse error.Open;
 }
 
+fn openFakeAt(path: []const u8, settings: []const u8, context: u32, info: *abi.Info) !*anyopaque {
+    const host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
+    const o: abi.Open = .{ .model_dir = abi.span(u8, path), .model_type = .{}, .config_json = .{}, .context = context, .max_concurrent = 2, .memory_budget = 0, .settings_json = abi.span(u8, settings), .options_json = .{}, .host = &host };
+    var v: abi.Verdict = .{};
+    return Fake.table.open(&o, info, &v) orelse error.Open;
+}
+
+test "llama adapter: the trained window opens when the host names none and the host's number otherwise; one that does not allocate halves" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try llamaGguf(&tmp, &buf);
+    var host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
+    // Before any open the engine claims no limit of its own: the host's number, else the header's trained window.
+    var ask: abi.Open = .{ .model_dir = abi.span(u8, path), .model_type = .{}, .config_json = .{}, .context = 0, .max_concurrent = 1, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
+    var n: u32 = 99;
+    try testing.expect(Fake.table.context_for.?(&ask, &n).isOk());
+    try testing.expectEqual(@as(u32, 1_048_576), n);
+    ask.context = 32768;
+    try testing.expect(Fake.table.context_for.?(&ask, &n).isOk());
+    try testing.expectEqual(@as(u32, 32768), n);
+
+    var info: abi.Info = undefined;
+    const trained = try openFakeAt(path, "{}", 0, &info);
+    try testing.expectEqual(@as(u32, 1_048_576), info.context_window);
+    try testing.expect(std.mem.indexOf(u8, info.startup.slice(), "asked") == null);
+    Fake.table.close(trained);
+    const asked = try openFakeAt(path, "{}", 32768, &info);
+    try testing.expectEqual(@as(u32, 32768), info.context_window);
+    try testing.expect(std.mem.indexOf(u8, info.startup.slice(), "asked") == null);
+    Fake.table.close(asked);
+    // Nothing above 200 000 allocates: 1048576 halves to 131072, and Info names both numbers.
+    FakeBridge.LlamaEngine.fail_above = 200_000;
+    defer FakeBridge.LlamaEngine.fail_above = 0;
+    const halved = try openFakeAt(path, "{}", 0, &info);
+    try testing.expectEqual(@as(u32, 131_072), info.context_window);
+    try testing.expect(std.mem.indexOf(u8, info.startup.slice(), "asked 1048576") != null);
+    Fake.table.close(halved);
+    // The floor: a window at it that does not allocate fails the open by name rather than halving past it.
+    FakeBridge.LlamaEngine.fail_above = 4096;
+    var v: abi.Verdict = .{};
+    ask.context = min_context;
+    try testing.expect(Fake.table.open(&ask, &info, &v) == null);
+    try testing.expect(v.code == .failed);
+}
+
+test "llama adapter: what an open measured bills the next one's window, by ratio" {
+    try testing.expectEqual(@as(u64, 0), Fake.learnedKv(null, 262_144));
+    try testing.expectEqual(@as(u64, 0), Fake.learnedKv(.{ .ctx = 0, .bytes = 48 << 30 }, 262_144));
+    try testing.expectEqual(@as(u64, 48 << 30), Fake.learnedKv(.{ .ctx = 262_144, .bytes = 48 << 30 }, 262_144));
+    try testing.expectEqual(@as(u64, 24 << 30), Fake.learnedKv(.{ .ctx = 262_144, .bytes = 48 << 30 }, 131_072));
+    try testing.expectEqual(@as(u64, 96 << 30), Fake.learnedKv(.{ .ctx = 262_144, .bytes = 48 << 30 }, 524_288));
+    // No window asked: the one measured.
+    try testing.expectEqual(@as(u64, 48 << 30), Fake.learnedKv(.{ .ctx = 262_144, .bytes = 48 << 30 }, 0));
+}
+
 test "llama adapter: an EOG id ends a request unemitted; a follow-up reuses its sequence's prefix; Info" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -235,7 +303,7 @@ test "llama adapter: an EOG id ends a request unemitted; a follow-up reuses its 
     defer Fake.table.close(e);
     try testing.expectEqualSlices(u32, &.{ 2, 3 }, abi.items(u32, info.eos));
     try testing.expectEqual(@as(u32, 2), info.max_concurrent);
-    try testing.expectEqual(default_context, info.context_window);
+    try testing.expectEqual(@as(u32, 1_048_576), info.context_window);
     try testing.expectEqual(@as(u32, FakeBridge.vocab), info.vocab_size);
     try testing.expect(info.caps.batches and !info.caps.drafts and info.caps.penalties and info.caps.logprobs and !info.caps.grammar);
 
