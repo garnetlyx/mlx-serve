@@ -176,6 +176,10 @@ int32_t mlx_llama_n_vocab(mlx_llama_engine *e) {
     return llama_vocab_n_tokens(e->vocab);
 }
 
+int32_t mlx_llama_n_ctx_train(mlx_llama_engine *e) {
+    return llama_model_n_ctx_train(e->model);
+}
+
 bool mlx_llama_has_mtp(mlx_llama_engine *e) {
     return e->has_mtp;
 }

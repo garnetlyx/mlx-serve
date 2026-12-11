@@ -18,8 +18,17 @@ pub fn Opened(comptime bridge: type) type {
 }
 
 /// Opens the GGUF at `path` on `bridge` (`bridge.zig`, or a test double) with a context of `s.seqs` sequences of
-/// `ctx_size` tokens each. An `mtp-*.gguf` head beside the model wins over the trunk's own NextN heads.
+/// `ctx_size` tokens each.
 pub fn open(comptime bridge: type, io: std.Io, gpa: std.mem.Allocator, path: []const u8, s: Settings, ctx_size: u32) !Opened(bridge) {
+    const engine = try openEngine(bridge, io, gpa, path, s);
+    errdefer engine.close();
+    const ctx = try openContext(bridge, engine, s, ctx_size);
+    return .{ .engine = engine, .ctx = ctx };
+}
+
+/// The loaded GGUF with its sidecars. Kept across the context attempts of one open: a window that does not
+/// allocate is retried smaller on the same weights.
+pub fn openEngine(comptime bridge: type, io: std.Io, gpa: std.mem.Allocator, path: []const u8, s: Settings) !*bridge.LlamaEngine {
     log.info("[llama] opening engine: {s}\n", .{path});
     const mtp_path: ?[]u8 = if (s.mtp_drafts > 0) model_discovery.findLlamaMtpSidecar(io, gpa, path) else null;
     defer if (mtp_path) |p| gpa.free(p);
@@ -39,7 +48,12 @@ pub fn open(comptime bridge: type, io: std.Io, gpa: std.mem.Allocator, path: []c
         engine.attachVision(p) catch log.warn("[llama] vision projector did not attach; serving text-only: {s}\n", .{p});
     }
     log.info("[llama] engine ready (EOS={d}, n_vocab={d}, vision={})\n", .{ engine.eosToken(), engine.nVocab(), engine.hasVision() });
+    return engine;
+}
 
+/// `engine`'s context of `s.seqs` sequences of `ctx_size` tokens each. An allocation that fails raises the
+/// bridge's error and keeps nothing.
+pub fn openContext(comptime bridge: type, engine: *bridge.LlamaEngine, s: Settings, ctx_size: u32) !*bridge.LlamaContext {
     const ctx = try engine.createContext(.{
         .ctx_size = @intCast(ctx_size),
         .n_seq = s.seqs,
@@ -51,5 +65,5 @@ pub fn open(comptime bridge: type, io: std.Io, gpa: std.mem.Allocator, path: []c
     log.info("[llama] context: {d} sequences x {d} tokens, KV {s}, MTP drafts {d}\n", .{
         ctx.seqs.len, ctx_size, s.kv_quant.label(), ctx.mtpDrafts(),
     });
-    return .{ .engine = engine, .ctx = ctx };
+    return ctx;
 }

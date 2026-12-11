@@ -11,6 +11,7 @@
 - **DeepSeek-V4.1 no longer answers the odd cached-prefix prompt with NaN logits.** Two of its decode kernels in flight together shared one arrival counter, so about one request in a thousand that resumed from the prefix cache returned `<｜begin▁of▁sentence｜>` with null logprobs.
 - **`/v1/completions` logprobs keep every alternative that is part of a character.** Fragments of a multi-byte character (Hindi, Korean, emoji) all read `\ufffd`, so `top_logprobs` repeated the key and a client kept only the last one; they are now spelled `bytes:\xNN`, as OpenAI does.
 - **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
+- **A GGUF on llama.cpp opens its trained window, not 8192.** With no `--ctx-size` and no `ctx_size`, every model advertises and opens the window it was trained for. A llama.cpp context that does not allocate halves until it does (the log and `/v1/models` name both numbers), and its KV is billed beside the GGUF — the footprint its open added — so the memory caps see it.
 
 ---
 
