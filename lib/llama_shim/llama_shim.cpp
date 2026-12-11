@@ -371,10 +371,10 @@ struct mlx_llama_memory_breakdown_data { size_t model = 0; size_t context = 0; s
 using mlx_llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, mlx_llama_memory_breakdown_data>;
 extern "C++" mlx_llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
-static void add_memory(const struct llama_context *ctx, mlx_llama_ctx_memory *out) {
+static void add_memory(const struct llama_context *ctx, mlx_llama_ctx_memory *out, bool with_model) {
     if (!ctx) return;
     for (const auto &entry : llama_get_memory_breakdown(ctx)) {
-        out->model += entry.second.model;
+        if (with_model) out->model += entry.second.model;
         out->state += entry.second.context + entry.second.compute;
     }
 }
@@ -382,8 +382,10 @@ static void add_memory(const struct llama_context *ctx, mlx_llama_ctx_memory *ou
 extern "C" void mlx_llama_ctx_measure(mlx_llama_ctx *c, mlx_llama_ctx_memory *out) {
     out->model = 0;
     out->state = 0;
-    add_memory(c->tgt, out);
-    add_memory(c->dft, out);
+    add_memory(c->tgt, out, true);
+    // A context reports the model it runs on: the draft context shares the trunk's weights unless a sidecar head
+    // gave it a model of its own. The trunk's weights are counted once.
+    if (c->dft) add_memory(c->dft, out, llama_get_model(c->dft) != llama_get_model(c->tgt));
 }
 
 static bool valid_seq(const mlx_llama_ctx *c, int32_t seq) {
