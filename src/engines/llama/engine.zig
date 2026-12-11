@@ -173,6 +173,14 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
         var learned: std.StringHashMapUnmanaged(Learned) = .empty;
         var learned_mutex: std.Io.Mutex = .init;
 
+        fn seqsOf(ctx: *B.LlamaContext) u32 {
+            return @intCast(ctx.seqs.len);
+        }
+
+        fn gb(bytes: u64) f64 {
+            return @as(f64, @floatFromInt(bytes)) / 1e9;
+        }
+
         /// PURE: the KV a context of `ctx` tokens costs a GGUF whose context of `l.ctx` tokens cost `l.bytes`
         /// (linear in the window; a bill for the same window is the measured number itself). None: 0.
         pub fn learnedKv(l: ?Learned, ctx: u32) u64 {
@@ -249,8 +257,13 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                     continue;
                 };
             };
-            const kv_bytes = footprint.delta(before, footprint.bytes());
+            const after = footprint.bytes();
+            const kv_bytes = footprint.delta(before, after);
             learnedPut(path, n_ctx, kv_bytes);
+            if (before != null and after != null)
+                log.info("[llama] context of {d} tokens x {d} sequences added {d:.1} GB to the process (footprint {d:.1} GB before, {d:.1} GB after)\n", .{
+                    n_ctx, seqsOf(ctx), gb(kv_bytes), gb(before.?), gb(after.?),
+                });
             errdefer ctx.free();
             const opened = .{ .engine = engine, .ctx = ctx };
             const vocab: usize = @intCast(@max(opened.engine.nVocab(), 0));
