@@ -74,6 +74,18 @@ pub fn scanLlmGguf(io: std.Io, allocator: std.mem.Allocator, dir: *std.Io.Dir, o
     return scan;
 }
 
+/// Bytes of the split set whose first shard is `model_file_path`; 0 for a single file, whose own size is the bill.
+pub fn shardSetBytes(io: std.Io, model_file_path: []const u8) u64 {
+    const first = std.fs.path.basename(model_file_path);
+    if (splitSet(first) == null) return 0;
+    // openDir asserts (→ ReleaseFast UB) on a non-absolute path.
+    const dir_path = std.fs.path.dirname(model_file_path) orelse return 0;
+    if (!std.fs.path.isAbsolute(dir_path)) return 0;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    return setBytes(io, dir, first);
+}
+
 /// Bytes of the split set whose first shard is `first`, in `dir`.
 fn setBytes(io: std.Io, dir: std.Io.Dir, first: []const u8) u64 {
     const set = splitSet(first) orelse return 0;

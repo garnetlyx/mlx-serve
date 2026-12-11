@@ -1752,7 +1752,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
         // Offline mode only runs with --prompt.
-        try runGgufOffline(io, allocator, model_dir, chosen, prompt.?, max_tokens, temperature, !no_vision);
+        try runGgufOffline(io, allocator, model_dir, chosen, prompt.?, max_tokens, temperature, ctx_size, !no_vision);
         return;
     }
 
@@ -2436,6 +2436,7 @@ fn runGgufOffline(
     prompt: []const u8,
     max_tokens: u32,
     temp: f32,
+    ctx_size: u32,
     vision: bool,
 ) !void {
     const gguf_path = resolveGgufFile(io, allocator, model_dir) catch |err| {
@@ -2452,6 +2453,7 @@ fn runGgufOffline(
     var gauges: engines_served.Gauges = .{};
     const s = try engines_served.Served.open(allocator, kind, .{
         .model_dir = gguf_path,
+        .context = ctx_size,
         .settings_json = settings,
     }, &progress, &gauges, null);
     defer s.close();

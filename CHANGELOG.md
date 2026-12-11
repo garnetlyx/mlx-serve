@@ -10,8 +10,8 @@
 - **`stream_experts` streams DeepSeek-V4.1's release experts (MXFP4) as shipped.** A pack whose routed experts kept the release's MXFP4 weights used to refuse the setting (`StreamedPackDtype`), so the lossless pack could only load whole.
 - **DeepSeek-V4.1 no longer answers the odd cached-prefix prompt with NaN logits.** Two of its decode kernels in flight together shared one arrival counter, so about one request in a thousand that resumed from the prefix cache returned `<｜begin▁of▁sentence｜>` with null logprobs.
 - **`/v1/completions` logprobs keep every alternative that is part of a character.** Fragments of a multi-byte character (Hindi, Korean, emoji) all read `\ufffd`, so `top_logprobs` repeated the key and a client kept only the last one; they are now spelled `bytes:\xNN`, as OpenAI does.
+- **A GGUF on llama.cpp opens its trained window, not 8192.** With no `--ctx-size` and no `ctx_size`, the llama.cpp engine requests the window the GGUF was trained for and advertises it unloaded. A context it cannot create retries at half size down to 8192 (the log and `/v1/models` name both numbers), and what llama.cpp reports holding — KV and compute buffers beside the weights — is billed to the memory caps.
 - **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
-- **A GGUF on llama.cpp opens its trained window, not 8192.** With no `--ctx-size` and no `ctx_size`, every model advertises and opens the window it was trained for. A llama.cpp context that does not allocate halves until it does (the log and `/v1/models` name both numbers), and its KV is billed beside the GGUF — the footprint its open added — so the memory caps see it.
 
 ---
 
