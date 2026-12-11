@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **A GLP control vector steers Qwen4 at launch (`--glp`) or from Model Settings.** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — Model Settings keeps one vector per model, `--glp-alpha` sets the launch strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
+- **llama.cpp b13171, from b12774.** Loads the Qwen4-35B-A3B GGUFs, which declare the `qwen4` pre-tokenizer type (llama.cpp added it in b12969); b12774 stopped at their vocabulary with `unknown pre-tokenizer type: 'qwen4'`. The MTP head beside such a pack engages.
 - **A GGUF on llama.cpp opens its trained window, not 8192.** With no `--ctx-size` and no `ctx_size`, the llama.cpp engine requests the window the GGUF was trained for and advertises it unloaded. A context it cannot create retries at half size down to 8192 (the log and `/v1/models` name both numbers), and what llama.cpp reports holding — KV and compute buffers beside the weights — is billed to the memory caps.
 - **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
 
