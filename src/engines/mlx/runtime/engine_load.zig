@@ -52,18 +52,6 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     const ctx = try decideEngineContext(params, table, spec, trained, if (kind == .ds4) .ds4 else .llama);
     var at = spec;
     at.context = ctx;
-    // llama.cpp's bill before the open (ds4 sizes its own): the GGUF and, once this process opened it, the context
-    // `ctx` allocates, so room is made for it or the load is refused by name.
-    if (kind == .llama) {
-        var host = served_mod.loadHost(sch);
-        var need: u64 = 0;
-        const o: abi.Open = .{ .model_dir = .of(route.path), .model_type = .{}, .config_json = .{}, .context = ctx, .max_concurrent = sch.queue_cap, .memory_budget = 0, .settings_json = .of(settings), .options_json = .{}, .host = &host };
-        const bill = table.load_bytes(&o, &need);
-        if (bill.code == .ok and need > 0) {
-            makeRoomInRam(sch, params.entry.id, need);
-            if (!scheduler_mod.skip_mem_preflight and memInsufficientForLoad(need, availForLoad(sch.io, need))) return error.NotEnoughMemory;
-        }
-    }
     const s = try Served.open(sch.allocator, kind, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
     try confirmEngineContext(params, s);
@@ -130,6 +118,19 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     install(sch, params, s, "");
 }
 
+/// What llama.cpp would hold for the GGUF at `path` opened at `ctx`: the engine's own bill — its files and the
+/// state its window holds — for the resident gate, which would otherwise size the load by its directory. ds4
+/// sizes its own session. Null when the engine cannot say.
+pub fn llamaBill(sch: *Scheduler, path: []const u8, ctx: u32) ?u64 {
+    const t = served_mod.table(.llama) orelse return null;
+    const settings = std.json.Stringify.valueAlloc(sch.allocator, sch.llama, .{}) catch return null;
+    defer sch.allocator.free(settings);
+    var host = served_mod.loadHost(sch);
+    const o: abi.Open = .{ .model_dir = .of(path), .model_type = .{}, .config_json = .{}, .context = ctx, .max_concurrent = sch.queue_cap, .memory_budget = 0, .settings_json = .of(settings), .options_json = .{}, .host = &host };
+    var need: u64 = 0;
+    return if (t.load_bytes(&o, &need).code == .ok) need else null;
+}
+
 /// The served context of an engine beside MLX, decided before it opens: the model's maximum, an operator's context
 /// and what the engine says it would open (`Engine.context_for`; an engine without it decides at load). Returns the
 /// context to open at: 0 (the engine's own) when an auto record is exactly that, so its own fallbacks stay its.
@@ -165,7 +166,7 @@ fn decideEngineContext(params: anytype, t: *const abi.Engine, spec: Served.Spec,
         owner.logDecided(params.entry.id, r);
         return error.ContextUnservable;
     }
-    return if (!r.manual() and r.tokens == r.runtime_limit) 0 else r.tokens;
+    return owner.openAt(r, in.runtime_limit);
 }
 
 /// The window the engine opened, through the owner: more than the record is kept (the host enforces the record),

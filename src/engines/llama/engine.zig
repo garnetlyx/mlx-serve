@@ -2,8 +2,8 @@
 //! model, decoded together on the adapter's own thread; requests past the free sequences wait in submit order.
 //!
 //! `Open.model_dir` names the `.gguf` file (a split GGUF's first shard); `settings_json` is `load.Settings`;
-//! `Open.context` is each sequence's context — the window the host decided, else the GGUF's trained window — and one
-//! that does not allocate halves until it does, `Info` naming what opened. The host renders the GGUF's chat
+//! `Open.context` is each sequence's context: the window the host decided, else the GGUF's trained window. A context
+//! llama.cpp does not create retries at half size down to `min_context`, `Info` naming what opened. The host renders the GGUF's chat
 //! template (`chat_template`) and tokenizes through `tokenize`, whose `specials` adds the model's BOS. Penalties,
 //! logit bias and logprobs run on the sequence's own logits row before the shim's sampler draws from it (such
 //! requests take no MTP round); grammar, the think budget and the tool gate are refused by name.
@@ -26,12 +26,12 @@ const Reason = book_mod.Reason;
 const io = book_mod.io;
 
 const bridge = @import("bridge.zig");
-const footprint = @import("footprint.zig");
+const model_discovery = @import("../../host/registry/discovery.zig");
 
 /// The table the host loads for llama.cpp (`host/engines/served.table`: builds that carry it).
 pub const table = Adapter(bridge, std.heap.smp_allocator).table;
 
-/// The smallest window `open` falls back to once an allocation fails: one every GGUF serves.
+/// The smallest window `open` retries at once its context was not created; below it the load fails.
 pub const min_context: u32 = 8192;
 
 /// Every GGUF whose header does not route to ds4 (`engine_pick.preferredEngine`).
@@ -95,9 +95,10 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             image_marker: []i32,
             eos: []u32,
             tokens: TokenTable,
-            file_bytes: u64,
-            /// What the context's allocation added to the process (measured at the open; llama.cpp reports no size).
-            kv_bytes: u64 = 0,
+            /// What llama.cpp says the context and its draft context hold, read at the open.
+            held: bridge.CtxMemory = .{ .model = 0, .state = 0 },
+            /// The vision projector's file: mtmd keeps its own account, so the file is what the engine bills.
+            vision_bytes: u64 = 0,
             thread: std.Thread = undefined,
             batched_logged: bool = false,
             startup_buf: [160]u8 = undefined,
@@ -165,74 +166,90 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             return st.size;
         }
 
-        /// What an open measured for a GGUF this process: its context's bytes at `ctx`, so a later bill of the same
-        /// file counts the KV it is about to allocate. Keyed by the model path.
-        const Learned = struct { ctx: u32, bytes: u64 };
+        /// What an open of a GGUF under given settings measured: the state its context held at `ctx` tokens, so a
+        /// later bill of the same file under the same settings counts the state it is about to hold.
+        const Learned = struct { ctx: u32, state: u64 };
         /// Process-lifetime memory: the table outlives every engine and their allocators.
         const cache_alloc = std.heap.c_allocator;
         var learned: std.StringHashMapUnmanaged(Learned) = .empty;
         var learned_mutex: std.Io.Mutex = .init;
 
-        /// PURE: what a context's open added to the process, less the files its warm-up paged in (billed as files).
-        pub fn contextCost(added: u64, file_bytes: u64) u64 {
-            return added -| file_bytes;
+        /// PURE: an estimate of the state a context of `ctx` tokens holds for a GGUF whose context of `l.ctx`
+        /// tokens held `l.state` — the KV grows with the window, the compute buffers do not. None: 0.
+        pub fn learnedState(l: ?Learned, ctx: u32) u64 {
+            const v = l orelse return 0;
+            if (v.ctx == 0) return 0;
+            const asked: u64 = if (ctx > 0) ctx else v.ctx;
+            if (asked == v.ctx) return v.state;
+            return @intCast(@min(@as(u128, v.state) * asked / v.ctx, std.math.maxInt(u64)));
         }
 
-        fn seqsOf(ctx: *B.LlamaContext) u32 {
-            return @intCast(ctx.seqs.len);
+        /// `path` under `settings_json`: what a measurement and the bills that read it are keyed by.
+        fn learnedKey(alloc: std.mem.Allocator, path: []const u8, settings_json: []const u8) ?[]u8 {
+            return std.mem.concat(alloc, u8, &.{ path, "\x00", settings_json }) catch null;
+        }
+
+        fn learnedGet(key: []const u8) ?Learned {
+            learned_mutex.lockUncancelable(io);
+            defer learned_mutex.unlock(io);
+            return learned.get(key);
+        }
+
+        fn learnedPut(key: []const u8, ctx: u32, held: u64) void {
+            learned_mutex.lockUncancelable(io);
+            defer learned_mutex.unlock(io);
+            const gop = learned.getOrPut(cache_alloc, key) catch return;
+            if (!gop.found_existing) {
+                gop.key_ptr.* = cache_alloc.dupe(u8, key) catch {
+                    _ = learned.remove(key);
+                    return;
+                };
+            }
+            gop.value_ptr.* = .{ .ctx = ctx, .state = held };
+        }
+
+        /// The GGUF's files as a load reads them: every shard of a split set, the vision projector and the MTP head
+        /// the settings ask for.
+        fn filesBill(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+            const path = abi.items(u8, o.model_dir);
+            bytes.* = @max(fileBytes(path), gguf_files.shardSetBytes(io, path));
+            const settings = parseSettings(abi.items(u8, o.settings_json)) catch return .{ .code = .unsupported, .why = abi.span(u8, "InvalidSettings") };
+            if (settings.vision) {
+                if (gguf_files.findVisionSidecar(io, gpa, path)) |p| {
+                    defer gpa.free(p);
+                    bytes.* +|= fileBytes(p);
+                }
+            }
+            if (settings.mtp_drafts > 0) {
+                if (model_discovery.findLlamaMtpSidecar(io, gpa, path)) |p| {
+                    defer gpa.free(p);
+                    bytes.* +|= fileBytes(p);
+                }
+            }
+            return .{};
+        }
+
+        /// What a load holds, as the scheduler's resident gate bills it: the files and — once this process opened
+        /// the GGUF under these settings — an estimate of the state a context of `o.context` (else of the window
+        /// last opened) holds.
+        fn loadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+            const v = filesBill(o, bytes);
+            if (v.code != .ok) return v;
+            const key = learnedKey(gpa, abi.items(u8, o.model_dir), abi.items(u8, o.settings_json)) orelse return .{};
+            defer gpa.free(key);
+            bytes.* +|= learnedState(learnedGet(key), o.context);
+            return .{};
+        }
+
+        /// The vision projector's file beside `path`, 0 without one.
+        fn visionFileBytes(path: []const u8) u64 {
+            const p = gguf_files.findVisionSidecar(io, gpa, path) orelse return 0;
+            defer gpa.free(p);
+            return fileBytes(p);
         }
 
         fn gb(bytes: u64) f64 {
             return @as(f64, @floatFromInt(bytes)) / 1e9;
-        }
-
-        /// PURE: the KV a context of `ctx` tokens costs a GGUF whose context of `l.ctx` tokens cost `l.bytes`
-        /// (linear in the window; a bill for the same window is the measured number itself). None: 0.
-        pub fn learnedKv(l: ?Learned, ctx: u32) u64 {
-            const v = l orelse return 0;
-            if (v.ctx == 0) return 0;
-            const asked: u64 = if (ctx > 0) ctx else v.ctx;
-            if (asked == v.ctx) return v.bytes;
-            return @intCast(@min(@as(u128, v.bytes) * asked / v.ctx, std.math.maxInt(u64)));
-        }
-
-        fn learnedGet(path: []const u8) ?Learned {
-            learned_mutex.lockUncancelable(io);
-            defer learned_mutex.unlock(io);
-            return learned.get(path);
-        }
-
-        fn learnedPut(path: []const u8, ctx: u32, bytes: u64) void {
-            learned_mutex.lockUncancelable(io);
-            defer learned_mutex.unlock(io);
-            const gop = learned.getOrPut(cache_alloc, path) catch return;
-            if (!gop.found_existing) {
-                gop.key_ptr.* = cache_alloc.dupe(u8, path) catch {
-                    _ = learned.remove(path);
-                    return;
-                };
-            }
-            gop.value_ptr.* = .{ .ctx = ctx, .bytes = bytes };
-        }
-
-        /// The GGUF and its vision sidecar, as files.
-        fn fileBytesWithSidecars(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
-            const path = abi.items(u8, o.model_dir);
-            bytes.* = fileBytes(path);
-            const settings = parseSettings(abi.items(u8, o.settings_json)) catch return .{ .code = .unsupported, .why = abi.span(u8, "InvalidSettings") };
-            const vision = if (settings.vision) gguf_files.findVisionSidecar(io, gpa, path) else null;
-            defer if (vision) |p| gpa.free(p);
-            if (vision) |p| bytes.* +|= fileBytes(p);
-            return .{};
-        }
-
-        /// The GGUF and what its context costs, as the scheduler's preflight bills it: the files and — once this
-        /// process opened it — the KV a context of `o.context` (else of the window last opened) allocates.
-        fn loadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
-            const v = fileBytesWithSidecars(o, bytes);
-            if (v.code != .ok) return v;
-            bytes.* +|= learnedKv(learnedGet(abi.items(u8, o.model_dir)), o.context);
-            return .{};
         }
 
         fn parseSettings(json: []const u8) !load.Settings {
@@ -259,28 +276,24 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             const trained: u32 = @intCast(@max(engine.nCtxTrain(), 0));
             const asked: u32 = if (o.context > 0) o.context else if (trained > 0) trained else min_context;
             var n_ctx = asked;
-            const before = footprint.bytes();
             const ctx = while (true) {
                 break load.openContext(B, engine, settings, n_ctx) catch |err| {
                     if (n_ctx <= min_context) return err;
                     const next = @max(min_context, n_ctx / 2);
-                    log.warn("[llama] a context of {d} tokens did not allocate ({s}); opening {d}\n", .{ n_ctx, @errorName(err), next });
+                    log.warn("[llama] context of {d} tokens was not created ({s}); opening {d}\n", .{ n_ctx, @errorName(err), next });
                     n_ctx = next;
                     continue;
                 };
             };
-            // The open's warm-up pages the weights in too; the files bill those, so the context is what is left.
-            var file_bytes: u64 = 0;
-            _ = fileBytesWithSidecars(o, &file_bytes);
-            const after = footprint.bytes();
-            const added = footprint.delta(before, after);
-            const kv_bytes = contextCost(added, file_bytes);
-            learnedPut(path, n_ctx, kv_bytes);
-            if (before != null and after != null)
-                log.info("[llama] context of {d} tokens x {d} sequences: {d:.1} GB of it beside the {d:.1} GB of files (process footprint {d:.1} -> {d:.1} GB)\n", .{
-                    n_ctx, seqsOf(ctx), gb(kv_bytes), gb(file_bytes), gb(before.?), gb(after.?),
-                });
+            const held = ctx.memory();
             errdefer ctx.free();
+            if (learnedKey(gpa, path, abi.items(u8, o.settings_json))) |key| {
+                defer gpa.free(key);
+                learnedPut(key, n_ctx, held.state);
+            }
+            log.info("[llama] context of {d} tokens x {d} sequences: llama.cpp holds {d:.1} GB of model and {d:.1} GB of state\n", .{
+                n_ctx, ctx.seqs.len, gb(held.model), gb(held.state),
+            });
             const opened = .{ .engine = engine, .ctx = ctx };
             const vocab: usize = @intCast(@max(opened.engine.nVocab(), 0));
             var eos: std.ArrayList(u32) = .empty;
@@ -297,6 +310,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                 try gpa.alloc(i32, 0);
             errdefer gpa.free(image_marker);
             if (opened.engine.hasVision() and image_marker.len == 0) return error.InvalidImageMarker;
+            const vision_bytes: u64 = if (opened.engine.hasVision()) visionFileBytes(path) else 0;
             st.* = .{
                 .book = .{ .gpa = gpa, .max_waiting = @max(o.max_concurrent, 1) },
                 .engine = opened.engine,
@@ -314,13 +328,13 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                 .image_marker = image_marker,
                 .eos = try eos.toOwnedSlice(gpa),
                 .tokens = tokens,
-                .file_bytes = file_bytes,
-                .kv_bytes = kv_bytes,
+                .held = held,
+                .vision_bytes = vision_bytes,
             };
             errdefer gpa.free(st.eos);
             st.thread = try std.Thread.spawn(.{}, work, .{st});
             var clamp_buf: [64]u8 = undefined;
-            const clamped = if (n_ctx < asked) std.fmt.bufPrint(&clamp_buf, " (asked {d}: no allocation)", .{asked}) catch "" else "";
+            const clamped = if (n_ctx < asked) std.fmt.bufPrint(&clamp_buf, " (asked {d}: not created)", .{asked}) catch "" else "";
             const startup = std.fmt.bufPrint(&st.startup_buf, "llama.cpp: {d} sequences x {d} tokens{s}, {d} MTP drafts", .{ seqs, n_ctx, clamped, opened.ctx.mtpDrafts() }) catch "";
             info.* = .{
                 .name = abi.span(u8, "llama.cpp"),
@@ -366,11 +380,11 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             state(e).book.status(out);
         }
 
-        /// What the engine holds: the GGUF with its sidecars and its context. llama.cpp's allocations sit outside
-        /// MLX's counters and it reports no size, so the context is what its open added to the process.
+        /// What the engine holds: what llama.cpp says its contexts hold (weights, KV and compute buffers) and the
+        /// vision projector's file.
         fn memory(e: *anyopaque, out: *abi.Memory) callconv(.c) void {
             const st = state(e);
-            const total = st.file_bytes + st.kv_bytes;
+            const total = st.held.model + st.held.state + st.vision_bytes;
             out.* = .{ .active = total, .cache = 0, .peak = total };
         }
 
@@ -542,5 +556,4 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
 
 test {
     _ = @import("engine_test.zig");
-    _ = footprint;
 }

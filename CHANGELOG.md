@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A GGUF on llama.cpp opens its trained window, not 8192.** With no `--ctx-size` and no `ctx_size`, every model advertises and opens the window it was trained for. A llama.cpp context that does not allocate halves until it does (the log and `/v1/models` name both numbers), and its KV is billed beside the GGUF — the footprint its open added — so the memory caps see it.
+- **A GGUF on llama.cpp opens its trained window, not 8192.** With no `--ctx-size` and no `ctx_size`, the llama.cpp engine requests the window the GGUF was trained for and advertises it unloaded. A context it cannot create retries at half size down to 8192 (the log and `/v1/models` name both numbers), and what llama.cpp reports holding — KV and compute buffers beside the weights — is billed to the memory caps.
 - **Qwen3.8-Flash-Next long replies get faster when your Mac can spare the room.** The n-gram table is now gathered on the GPU automatically when RAM comfortably covers its ~30 GB plus a full 256k-token context — about 9–10% more decoded tokens a second from 50k-token contexts; Macs without that room keep the memory-light host read, and `--no-ple-gpu` (an app toggle) keeps it everywhere.
 
 ---

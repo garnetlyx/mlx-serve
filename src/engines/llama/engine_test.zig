@@ -92,6 +92,11 @@ const FakeBridge = struct {
         seqs: []LlamaSeq,
         drafts: u32,
         ctx_size: i32 = 0,
+        /// What `memory` answers for a context; a test sets it.
+        var held: bridge.CtxMemory = .{ .model = 0, .state = 0 };
+        pub fn memory(_: *LlamaContext) bridge.CtxMemory {
+            return held;
+        }
         pub fn free(c: *LlamaContext) void {
             for (c.seqs) |*s| s.resident.deinit(testing.allocator);
             testing.allocator.free(c.seqs);
@@ -283,17 +288,42 @@ test "llama adapter: the trained window opens when the host names none and the h
     try testing.expect(v.code == .failed);
 }
 
-test "llama adapter: what an open measured bills the next one's window, by ratio" {
-    try testing.expectEqual(@as(u64, 0), Fake.learnedKv(null, 262_144));
-    try testing.expectEqual(@as(u64, 0), Fake.learnedKv(.{ .ctx = 0, .bytes = 48 << 30 }, 262_144));
-    try testing.expectEqual(@as(u64, 48 << 30), Fake.learnedKv(.{ .ctx = 262_144, .bytes = 48 << 30 }, 262_144));
-    try testing.expectEqual(@as(u64, 24 << 30), Fake.learnedKv(.{ .ctx = 262_144, .bytes = 48 << 30 }, 131_072));
-    try testing.expectEqual(@as(u64, 96 << 30), Fake.learnedKv(.{ .ctx = 262_144, .bytes = 48 << 30 }, 524_288));
+test "llama adapter: the state an open measured bills the next window, by ratio" {
+    try testing.expectEqual(@as(u64, 0), Fake.learnedState(null, 262_144));
+    try testing.expectEqual(@as(u64, 0), Fake.learnedState(.{ .ctx = 0, .state = 48 << 30 }, 262_144));
+    try testing.expectEqual(@as(u64, 48 << 30), Fake.learnedState(.{ .ctx = 262_144, .state = 48 << 30 }, 262_144));
+    try testing.expectEqual(@as(u64, 24 << 30), Fake.learnedState(.{ .ctx = 262_144, .state = 48 << 30 }, 131_072));
+    try testing.expectEqual(@as(u64, 96 << 30), Fake.learnedState(.{ .ctx = 262_144, .state = 48 << 30 }, 524_288));
     // No window asked: the one measured.
-    try testing.expectEqual(@as(u64, 48 << 30), Fake.learnedKv(.{ .ctx = 262_144, .bytes = 48 << 30 }, 0));
-    // An open's footprint delta carries the weights its warm-up paged in; the files bill those.
-    try testing.expectEqual(@as(u64, 31 << 30), Fake.contextCost(73 << 30, 42 << 30));
-    try testing.expectEqual(@as(u64, 0), Fake.contextCost(8 << 30, 42 << 30));
+    try testing.expectEqual(@as(u64, 48 << 30), Fake.learnedState(.{ .ctx = 262_144, .state = 48 << 30 }, 0));
+}
+
+test "llama adapter: memory bills what llama.cpp says it holds; a later bill counts that state once, by window" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try llamaGguf(&tmp, &buf);
+    FakeBridge.LlamaContext.held = .{ .model = 1 << 30, .state = 2 << 30 };
+    defer FakeBridge.LlamaContext.held = .{ .model = 0, .state = 0 };
+    const host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
+    const settings = "{\"seqs\":2,\"mtp_drafts\":0,\"vision\":false}";
+    var o: abi.Open = .{ .model_dir = abi.span(u8, path), .model_type = .{}, .config_json = .{}, .context = 0, .max_concurrent = 1, .memory_budget = 0, .settings_json = abi.span(u8, settings), .options_json = .{}, .host = &host };
+    var files: u64 = 0;
+    try testing.expect(Fake.table.load_bytes(&o, &files).isOk());
+    const file_bytes = files; // Nothing measured for this file yet: the GGUF alone.
+    try testing.expect(file_bytes > 0);
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const e = Fake.table.open(&o, &info, &v) orelse return error.TestUnexpectedResult;
+    var m: abi.Memory = .{};
+    Fake.table.memory(e, &m);
+    try testing.expectEqual(@as(u64, 3 << 30), m.active);
+    Fake.table.close(e);
+    try testing.expect(Fake.table.load_bytes(&o, &files).isOk());
+    try testing.expectEqual(file_bytes + (2 << 30), files); // the window asked is the one measured
+    o.context = 131_072;
+    try testing.expect(Fake.table.load_bytes(&o, &files).isOk());
+    try testing.expectEqual(file_bytes + (256 << 20), files); // an eighth of the window: an eighth of the state
 }
 
 test "llama adapter: an EOG id ends a request unemitted; a follow-up reuses its sequence's prefix; Info" {

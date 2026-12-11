@@ -323,7 +323,8 @@ fn checkTable(engine: *const abi.Engine, fx: Fixture) !void {
     const i = s.info;
     if (i.size < @sizeOf(abi.Info) or i.name.len == 0 or i.context_window == 0 or i.max_concurrent == 0) return error.InfoHeader;
     if ((i.threading == .host_gpu_thread) != (engine.step != null)) return error.ThreadingMismatch;
-    // What an engine says it would open, before the open, is what it opened: the host advertises it unloaded.
+    // What an engine says it expects to open, before the open, is what it opened here, where nothing limits it:
+    // the host advertises that number unloaded.
     if (engine.contextFor()) |ctx_for| {
         const o = s.openArgs();
         var would: u32 = 0;

@@ -71,6 +71,9 @@ pub const GgmlType = struct {
 pub extern fn mlx_llama_ctx_create(e: *Engine, p: *const CtxParams, err: ?[*]u8, errlen: usize) ?*Ctx;
 pub extern fn mlx_llama_ctx_free(c: ?*Ctx) void;
 pub extern fn mlx_llama_ctx_mtp_drafts(c: *Ctx) i32;
+
+pub const CtxMemory = extern struct { model: u64, state: u64 };
+pub extern fn mlx_llama_ctx_measure(c: *Ctx, out: *CtxMemory) void;
 pub extern fn mlx_llama_seq_logits(c: *Ctx, seq: i32) ?[*]f32;
 
 pub extern fn mlx_llama_seq_prefill(c: *Ctx, seq: i32, tokens: [*]const i32, n_tokens: i32, err: ?[*]u8, errlen: usize) i32;

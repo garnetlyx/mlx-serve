@@ -148,10 +148,9 @@ fn preloadGgufCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []co
     errdefer allocator.free(gguf_path);
 
     const engine = served.ggufEngine(io, allocator, gguf_path, forced);
-    // Nobody named a context: a llama.cpp GGUF's ask is its own trained window. Without this the
-    // engine's fallback (8192) silently caps a model whose header declares far more — display is
-    // the effective pin-or-native pair (`api/models.zig advertisedStubContext`), while this stub
-    // bills the window a load would actually open at. ds4 sizes its own session.
+    // Nobody named a context: a llama.cpp GGUF opens its trained window, so the stub carries it — display is
+    // the effective pin-or-native pair (`api/models.zig advertisedStubContext`) and the resident gate bills the
+    // window a load opens at. ds4 sizes its own session.
     const ctx = if (ctx_size == 0 and engine == .llama) ggufTrainedContext(io, allocator, gguf_path) else ctx_size;
     var state = try buildGgufStubCpuState(allocator, engine, ctx);
     state.gguf = .{ .path = gguf_path, .engine = engine, .disk_only_bytes = if (engine == .ds4) gguf_meta.ds4DiskOnlyBytes(io, allocator, gguf_path) else 0 };

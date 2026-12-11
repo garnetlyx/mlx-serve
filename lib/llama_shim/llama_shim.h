@@ -86,6 +86,13 @@ void mlx_llama_ctx_free(mlx_llama_ctx *c);
 // Draft tokens per MTP round this context runs, 0 when it has no MTP context.
 int32_t mlx_llama_ctx_mtp_drafts(mlx_llama_ctx *c);
 
+// What the context and its MTP draft context hold, by llama.cpp's own account.
+typedef struct mlx_llama_ctx_memory {
+    uint64_t model;  // the weights they hold
+    uint64_t state;  // their KV and compute buffers: what grows with the window
+} mlx_llama_ctx_memory;
+void mlx_llama_ctx_measure(mlx_llama_ctx *c, mlx_llama_ctx_memory *out);
+
 // Decode `tokens` into `seq` from its current position, chunked to the batch
 // size, with logits for the last token. 0 ok, -1 on failure (the sequence is
 // left cleared: nothing resident).

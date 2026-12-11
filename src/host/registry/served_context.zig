@@ -100,6 +100,16 @@ pub fn askOf(r: *const ServedContext) Ask {
     };
 }
 
+/// The number a load opens at for a decided record. An auto record that is exactly what the engine opens unasked
+/// (`engine_own`) defers to the engine, keeping its own fallbacks (0); anything else is asked by number — a manual
+/// context, or a window an open set, which a reload asks exactly whatever the engine would open unasked now.
+pub fn openAt(r: *const ServedContext, engine_own: ?u32) u32 {
+    if (!r.manual() and r.source != .runtime) {
+        if (engine_own) |n| if (n != 0 and r.tokens == n) return 0;
+    }
+    return r.tokens;
+}
+
 /// PURE: `r` once the runtime opened, holding `opened` (0 = no limit of its own) for the reason `why`. A runtime
 /// may hold more than asked; less moves an auto or `--ctx-size` record (the epoch moves with it) and refuses a
 /// per-model `ctx_size`.
@@ -297,6 +307,17 @@ test "confirm: a runtime holding more keeps the record; less moves an auto recor
     const clamped = confirm(flag, 262_144, "bank");
     try testing.expectEqual(@as(u32, 262_144), clamped.tokens);
     try testing.expectEqual(Source.launch_flag_clamped, clamped.source);
+}
+
+test "openAt: an auto record that is the engine's own unasked window defers to it; a window an open set is asked exactly" {
+    const first = decide(.{ .model_max = 1_048_576, .runtime_limit = 1_048_576, .runtime = .ds4 });
+    try testing.expectEqual(@as(u32, 0), openAt(&first, 1_048_576));
+    try testing.expectEqual(@as(u32, 1_048_576), openAt(&first, null));
+    // The engine fell back at the open: a reload asks for that number, not for the trained window it would name.
+    const shrunk = confirm(first, 32_768, "ds4: trained session refused");
+    try testing.expectEqual(@as(u32, 32_768), openAt(&shrunk, 1_048_576));
+    const manual = decide(.{ .model_max = 1_048_576, .model_ctx = 4096 });
+    try testing.expectEqual(@as(u32, 4096), openAt(&manual, 4096));
 }
 
 test "begin: a reload under the same key serves the remembered record; a key change decides again and moves the epoch" {

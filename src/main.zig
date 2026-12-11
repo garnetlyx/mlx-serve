@@ -2469,7 +2469,7 @@ fn runGgufOffline(
     var gauges: engines_served.Gauges = .{};
     const s = try engines_served.Served.open(allocator, kind, .{
         .model_dir = gguf_path,
-        .context = if (engine == .ds4) ctx_size else 0,
+        .context = ctx_size,
         .settings_json = settings,
     }, &progress, &gauges, null);
     defer s.close();

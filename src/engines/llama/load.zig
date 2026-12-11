@@ -13,19 +13,6 @@ pub const max_seqs = 64;
 pub const Settings = @import("../../sdk/quant/gguf/llama_settings.zig").Settings;
 pub const LlamaKvQuant = @import("../../sdk/quant/gguf/llama_settings.zig").LlamaKvQuant;
 
-pub fn Opened(comptime bridge: type) type {
-    return struct { engine: *bridge.LlamaEngine, ctx: *bridge.LlamaContext };
-}
-
-/// Opens the GGUF at `path` on `bridge` (`bridge.zig`, or a test double) with a context of `s.seqs` sequences of
-/// `ctx_size` tokens each.
-pub fn open(comptime bridge: type, io: std.Io, gpa: std.mem.Allocator, path: []const u8, s: Settings, ctx_size: u32) !Opened(bridge) {
-    const engine = try openEngine(bridge, io, gpa, path, s);
-    errdefer engine.close();
-    const ctx = try openContext(bridge, engine, s, ctx_size);
-    return .{ .engine = engine, .ctx = ctx };
-}
-
 /// The loaded GGUF with its sidecars. Kept across the context attempts of one open: a window that does not
 /// allocate is retried smaller on the same weights.
 pub fn openEngine(comptime bridge: type, io: std.Io, gpa: std.mem.Allocator, path: []const u8, s: Settings) !*bridge.LlamaEngine {

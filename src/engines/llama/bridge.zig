@@ -87,6 +87,8 @@ pub const ContextOptions = struct {
     mtp_drafts: u32 = 0,
 };
 
+pub const CtxMemory = struct { model: u64, state: u64 };
+
 pub const LlamaEngine = struct {
     allocator: std.mem.Allocator,
     handle: *ffi.Engine,
@@ -396,6 +398,14 @@ pub const LlamaContext = struct {
     }
 
     /// Draft tokens per MTP round, 0 without an MTP context.
+    /// What the context and its MTP draft context hold, by llama.cpp's own account: `model` the weights,
+    /// `state` the KV and compute buffers that grow with the window.
+    pub fn memory(self: *LlamaContext) CtxMemory {
+        var out: ffi.CtxMemory = .{ .model = 0, .state = 0 };
+        ffi.mlx_llama_ctx_measure(self.handle, &out);
+        return .{ .model = out.model, .state = out.state };
+    }
+
     pub fn mtpDrafts(self: *const LlamaContext) u32 {
         return @intCast(ffi.mlx_llama_ctx_mtp_drafts(self.handle));
     }

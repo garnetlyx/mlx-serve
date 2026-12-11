@@ -167,7 +167,7 @@ pub const LoadParams = struct {
     /// The --ctx-size launch flag (0 = unset). Cold-loaded GGUF entries have
     /// no config.json to size their context from, so `preloadCpuState` sizes
     /// the stub config with this — same rule as the startup GGUF paths
-    /// (llama: ctx or 8192; ds4: clampSessionCtx). MLX cold loads read their
+    /// (llama: the host's number, else the GGUF's trained window; ds4: clampSessionCtx). MLX cold loads read their
     /// own config.json and ignore it.
     ctx_size: u32 = 0,
 };
