@@ -921,6 +921,13 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         null;
     const discovered_bytes = entry.bytes_on_disk;
     var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
+    // llama.cpp bills a GGUF's load itself — its files and the state its window opens — where the directory's size
+    // would miss the context.
+    if (owned.gguf) |g| if (g.engine == .llama) {
+        if (engines_load.llamaBill(self, g.path, owned.config.max_position_embeddings)) |bill| {
+            resident_model_bytes = bill;
+        }
+    };
     // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
     if (validated_model_bytes) |billed| if (@import("runtime/preflight.zig").accelOverCap(self.io, owned.config, billed, self.registry.max_resident_mem)) {
         if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;

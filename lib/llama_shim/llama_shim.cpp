@@ -6,6 +6,7 @@
 // for the NextN staging calls below; the exported surface is the C header.
 #include "llama_shim.h"
 
+#include "ggml-backend.h"
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -361,6 +363,27 @@ extern "C" void mlx_llama_ctx_free(mlx_llama_ctx *c) {
 
 extern "C" int32_t mlx_llama_ctx_mtp_drafts(mlx_llama_ctx *c) {
     return c->mtp_drafts;
+}
+
+// llama.cpp's staging API (src/llama-ext.h at the pinned release): the prebuilt library ships the public headers
+// only, so its two declarations are repeated here, and its C++ return never leaves this translation unit.
+struct mlx_llama_memory_breakdown_data { size_t model = 0; size_t context = 0; size_t compute = 0; };
+using mlx_llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, mlx_llama_memory_breakdown_data>;
+extern "C++" mlx_llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+
+static void add_memory(const struct llama_context *ctx, mlx_llama_ctx_memory *out) {
+    if (!ctx) return;
+    for (const auto &entry : llama_get_memory_breakdown(ctx)) {
+        out->model += entry.second.model;
+        out->state += entry.second.context + entry.second.compute;
+    }
+}
+
+extern "C" void mlx_llama_ctx_measure(mlx_llama_ctx *c, mlx_llama_ctx_memory *out) {
+    out->model = 0;
+    out->state = 0;
+    add_memory(c->tgt, out);
+    add_memory(c->dft, out);
 }
 
 static bool valid_seq(const mlx_llama_ctx *c, int32_t seq) {

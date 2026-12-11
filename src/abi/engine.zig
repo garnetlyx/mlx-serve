@@ -252,8 +252,9 @@ pub const Engine = extern struct {
     admission: ?*const Admission = null,
 
     // ── appended: the host reads each by size (`contextFor`)
-    /// The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 =
-    /// the engine's own). Null = known only once it opens.
+    /// The context `o` is expected to open, prompt + reply, before any open: pure, no GPU, no memory read
+    /// (`o.context` 0 = the engine's own). An open that serves less says so through `Info`, and the host records
+    /// that. Null = known only once it opens.
     context_for: ?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict = null,
 
     /// The smallest table this host takes: an engine built before the appended members.
