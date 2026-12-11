@@ -37,9 +37,22 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
         break :blk info.context_length;
     };
     const spec: Served.Spec = .{ .model_dir = route.path, .max_concurrent = sch.queue_cap, .settings_json = settings };
-    const ctx = try decideEngineContext(params, served_mod.table(kind) orelse return error.EngineUnavailable, spec, trained, .llama);
+    const table = served_mod.table(kind) orelse return error.EngineUnavailable;
+    const ctx = try decideEngineContext(params, table, spec, trained, .llama);
     var at = spec;
     at.context = ctx;
+    // llama.cpp's bill before the open: the GGUF and, once this process opened it, the context `ctx` allocates,
+    // so room is made for it or the load is refused by name.
+    {
+        var host = served_mod.loadHost(sch);
+        var need: u64 = 0;
+        const o: abi.Open = .{ .model_dir = .of(route.path), .model_type = .{}, .config_json = .{}, .context = ctx, .max_concurrent = sch.queue_cap, .memory_budget = 0, .settings_json = .of(settings), .options_json = .{}, .host = &host };
+        const bill = table.load_bytes(&o, &need);
+        if (bill.code == .ok and need > 0) {
+            makeRoomInRam(sch, params.entry.id, need);
+            if (!scheduler_mod.skip_mem_preflight and memInsufficientForLoad(need, availForLoad(sch.io, need))) return error.NotEnoughMemory;
+        }
+    }
     const s = try Served.open(sch.allocator, kind, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
     try confirmEngineContext(params, s);
@@ -253,7 +266,7 @@ fn install(sch: *Scheduler, params: anytype, s: *Served, drafter_path: []const u
     sch.registry.mutex.unlock(sch.io);
 }
 
-test "a GGUF stub decides what llama.cpp will open: its own 8192, not the header's trained window" {
+test "a GGUF stub decides what its engine will open: its trained window, from the header" {
     const testing = std.testing;
     const a = testing.allocator;
     const io = testing.io;
@@ -274,9 +287,11 @@ test "a GGUF stub decides what llama.cpp will open: its own 8192, not the header
     var n: u32 = 0;
     if (served_mod.table(.llama)) |t| {
         try testing.expect(t.contextFor().?(&o, &n).isOk());
-        // Unloaded, the row showed the trained 1048576 while the load opened 8192.
+        // No limit of its own: the trained 1048576 decides (less only when it does not allocate, which the
+        // open reports).
+        try testing.expectEqual(@as(u32, 1_048_576), n);
         const r = owner.decide(.{ .model_max = 1_048_576, .runtime_limit = n, .runtime = .llama });
-        try testing.expectEqual(@as(?u32, 8192), r.advertised());
+        try testing.expectEqual(@as(?u32, 1_048_576), r.advertised());
     }
 }
 

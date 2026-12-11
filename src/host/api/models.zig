@@ -1335,12 +1335,12 @@ test "GGUF accounting: an unloaded catalog row exposes the trained context and w
         defer parsed.deinit();
         const row = parsed.value.object;
         try testing.expectEqual(@as(i64, 131072), row.get("meta").?.object.get("model_max_tokens").?.integer);
-        // The served context is what llama.cpp opens with none asked: its own 8192.
+        // The served context is what llama.cpp opens with none asked: the trained window.
         if (@import("../engines/served.zig").table(.llama) == null) continue;
-        try testing.expectEqual(@as(i64, 8192), (row.get("context_length") orelse return error.TestUnexpectedResult).integer);
-        try testing.expectEqual(@as(i64, 8192), row.get("max_model_len").?.integer);
-        try testing.expectEqual(@as(i64, 8192), row.get("meta").?.object.get("context_length").?.integer);
-        try testing.expectEqual(@as(i64, 8192), row.get("agent_budget").?.object.get("context").?.integer);
+        try testing.expectEqual(@as(i64, 131072), (row.get("context_length") orelse return error.TestUnexpectedResult).integer);
+        try testing.expectEqual(@as(i64, 131072), row.get("max_model_len").?.integer);
+        try testing.expectEqual(@as(i64, 131072), row.get("meta").?.object.get("context_length").?.integer);
+        try testing.expectEqual(@as(i64, 131072), row.get("agent_budget").?.object.get("context").?.integer);
     }
 }
 
@@ -1485,7 +1485,7 @@ test "an unloaded stub with no pin advertises the launch --ctx-size" {
     try testing.expectEqual(@as(i64, 262144), p.value.object.get("agent_budget").?.object.get("context").?.integer);
 }
 
-test "an unloaded llama.cpp GGUF shows the 8192 its engine opens with no --ctx-size, not its trained length" {
+test "an unloaded llama.cpp GGUF shows its trained length with no --ctx-size, as an MLX pack does" {
     if (@import("../engines/served.zig").table(.llama) == null) return error.SkipZigTest;
     const a = testing.allocator;
     const io = testing.io;
@@ -1507,8 +1507,8 @@ test "an unloaded llama.cpp GGUF shows the 8192 its engine opens with no --ctx-s
     defer a.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
-    try testing.expectEqual(@as(i64, 8192), parsed.value.object.get("context_length").?.integer);
-    try testing.expectEqual(@as(i64, 8192), parsed.value.object.get("agent_budget").?.object.get("context").?.integer);
+    try testing.expectEqual(@as(i64, 131072), parsed.value.object.get("context_length").?.integer);
+    try testing.expectEqual(@as(i64, 131072), parsed.value.object.get("agent_budget").?.object.get("context").?.integer);
 }
 
 test "one --ctx-size across two unloaded models: served on the larger, clamped on the smaller by name" {
