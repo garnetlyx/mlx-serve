@@ -10,6 +10,7 @@ pub const getAvailableMemBytes = system.getAvailableMemBytes;
 pub const getLoadAvailableMemBytes = system.getLoadAvailableMemBytes;
 pub const getLoadRoomBytes = system.getLoadRoomBytes;
 pub const memoryPressureLevel = system.memoryPressureLevel;
+pub const pressureName = system.pressureName;
 pub const underMemoryPressure = system.underMemoryPressure;
 pub const osReserveBytes = system.osReserveBytes;
 pub const parseOsReserveGib = system.parseOsReserveGib;
