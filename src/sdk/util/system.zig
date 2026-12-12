@@ -203,6 +203,15 @@ pub fn getAvailableMemBytes() u64 {
     return memoryPool(mlx.weightsInDeviceMemory(), mlx.freeDeviceMemory(), host +| returnedNotShown(host));
 }
 
+/// Pages nothing holds, free and speculative — `top`'s "unused": what is left before the OS takes file cache
+/// and purgeable memory back. The part of `getAvailableMemBytes` it does not have to reclaim first.
+pub fn getUnusedMemBytes() u64 {
+    if (comptime builtin.os.tag == .windows) return windowsMemStatus().ullAvailPhys;
+    if (comptime !builtin.os.tag.isDarwin()) return linuxMemInfoKib("MemFree:") * 1024;
+    const v = darwinVm() orelse return 0;
+    return (@as(u64, v.vm.free_count) + v.vm.speculative_count) * v.page;
+}
+
 /// macOS shows memory MLX handed back about a second late, while a new allocation can take it at once: a reading
 /// taken right after an eviction or an unload refused work that fit. This carries what MLX returned between two
 /// close readings until the OS figure shows it, or MLX takes it again.
@@ -892,6 +901,14 @@ test "prefix cache pressure: override file stays inert until set, then supplies 
             try t.expect(real == 1 or real == 2 or real == 4);
         }
     }
+}
+
+test "getUnusedMemBytes: the pages nothing holds, without the cache and purgeable memory available counts" {
+    const page: u64 = 16 << 10;
+    reading_override = plantVm(16 << 30, page, .{ .wired = 8 << 30, .anonymous = 2 << 30, .compressor = 0, .purgeable = 1 << 30, .file = 4 << 30 });
+    defer reading_override = null;
+    try std.testing.expectEqual(@as(u64, 2 << 30), getUnusedMemBytes());
+    try std.testing.expect(getAvailableMemBytes() > getUnusedMemBytes());
 }
 
 test "pressureName names each level the kernel reports and the read that failed" {
