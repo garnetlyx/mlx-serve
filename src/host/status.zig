@@ -7,6 +7,7 @@ pub const getProcAvailableMemBytes = system.getProcAvailableMemBytes;
 pub const memoryPool = system.memoryPool;
 pub const getTotalMemBytes = system.getTotalMemBytes;
 pub const getAvailableMemBytes = system.getAvailableMemBytes;
+pub const getUnusedMemBytes = system.getUnusedMemBytes;
 pub const getLoadAvailableMemBytes = system.getLoadAvailableMemBytes;
 pub const getLoadRoomBytes = system.getLoadRoomBytes;
 pub const memoryPressureLevel = system.memoryPressureLevel;

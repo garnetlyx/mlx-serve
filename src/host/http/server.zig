@@ -930,9 +930,10 @@ fn logMemoryHeartbeat(sch: *Scheduler) void {
     const state = sch.registry.memoryState();
     if (state.models == 0) return;
     var buf: [192]u8 = undefined;
-    log.info("[mem] heartbeat: {s}; available {d:.1} GB, pressure {s}, footprint {d:.1} GB\n", .{
+    log.info("[mem] heartbeat: {s}; available {d:.1} GB ({d:.1} GB unused), pressure {s}, footprint {d:.1} GB\n", .{
         state.text(&buf),
         @as(f64, @floatFromInt(metrics.getAvailableMemBytes())) / 1_073_741_824.0,
+        @as(f64, @floatFromInt(metrics.getUnusedMemBytes())) / 1_073_741_824.0,
         metrics.pressureName(metrics.memoryPressureLevel()),
         @as(f64, @floatFromInt(metrics.getAppMemFootprintMb())) / 1024.0,
     });
