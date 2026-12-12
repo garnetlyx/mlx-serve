@@ -999,6 +999,7 @@ pub const ModelRegistry = struct {
         entry.state = .unloaded;
         entry.error_name = null;
         self.stateChanged();
+        self.logMemoryLocked("unload");
     }
 
     /// Phase D: count of currently-loaded (`.ready` or `.evicting`) entries.
@@ -1036,14 +1037,14 @@ pub const ModelRegistry = struct {
 
     /// Phase D: subtract `bytes` from the resident accounting. Caller holds
     /// `mutex`. Used after `unloadResident()` to keep `current_resident_bytes`
-    /// in sync with the actual GPU footprint.
+    /// in sync with the actual GPU footprint. The entry still holds its slot
+    /// here; `finalizeEvictionLocked` states the new resident set in the log.
     pub fn accountEvictedLocked(self: *ModelRegistry, bytes: u64) void {
         if (self.current_resident_bytes >= bytes) {
             self.current_resident_bytes -= bytes;
         } else {
             self.current_resident_bytes = 0;
         }
-        self.logMemoryLocked("unload");
     }
 
     /// The resident set and its limit, as the `[mem]` lines state them.
@@ -2262,6 +2263,21 @@ test "ModelRegistry: memoryState is the resident set, what it reserved and the r
     state = reg.memoryState();
     try testing.expectEqual(@as(u64, 100), state.resident);
     try testing.expectEqual(@as(?u64, 900), state.headroom());
+}
+
+test "ModelRegistry: an evicted model leaves the count and the bytes in one step" {
+    var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 3, 1000, null);
+    defer reg.deinit();
+    _ = try makeReadyStub(reg, "a", 100);
+    const gone = try makeReadyStub(reg, "b", 250);
+    try testing.expectEqual(@as(u32, 2), reg.memoryState().models);
+    reg.mutex.lockUncancelable(reg.io);
+    defer reg.mutex.unlock(reg.io);
+    reg.accountEvictedLocked(250);
+    // The bytes are gone; the entry still holds its slot until it is finalized.
+    try testing.expectEqual(ModelRegistry.MemoryState{ .models = 2, .resident = 100, .reserved = 0, .limit = 1000 }, reg.memoryStateLocked());
+    reg.finalizeEvictionLocked(gone);
+    try testing.expectEqual(ModelRegistry.MemoryState{ .models = 1, .resident = 100, .reserved = 0, .limit = 1000 }, reg.memoryStateLocked());
 }
 
 test "MemoryState: the room left is null without a byte cap and never below zero; the text names both" {
