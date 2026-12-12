@@ -366,6 +366,19 @@ pub fn underMemoryPressure(level: u32) bool {
     return level >= 2;
 }
 
+/// `memoryPressureLevel`'s value as a word for the logs: `kern.memorystatus_vm_pressure_level` is one of
+/// normal (1), warning (2), urgent (4) or critical (8); 0 is a read that failed or a platform without it.
+pub fn pressureName(level: u32) []const u8 {
+    return switch (level) {
+        0 => "n/a",
+        1 => "normal",
+        2 => "warning",
+        4 => "urgent",
+        8 => "critical",
+        else => "other",
+    };
+}
+
 /// Total physical RAM (hw.memsize on Darwin; /proc/meminfo on Linux). 0 on failure.
 fn hostTotalMemBytes() u64 {
     if (comptime builtin.os.tag == .windows) return windowsMemStatus().ullTotalPhys;
@@ -879,4 +892,13 @@ test "prefix cache pressure: override file stays inert until set, then supplies 
             try t.expect(real == 1 or real == 2 or real == 4);
         }
     }
+}
+
+test "pressureName names each level the kernel reports and the read that failed" {
+    try std.testing.expectEqualStrings("normal", pressureName(1));
+    try std.testing.expectEqualStrings("warning", pressureName(2));
+    try std.testing.expectEqualStrings("urgent", pressureName(4));
+    try std.testing.expectEqualStrings("critical", pressureName(8));
+    try std.testing.expectEqualStrings("other", pressureName(3));
+    try std.testing.expectEqualStrings("n/a", pressureName(0));
 }

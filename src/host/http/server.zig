@@ -290,11 +290,9 @@ pub fn getTimeoutNs() u64 {
 /// serve mode (set by `serve()`); null only before `serve()` runs. Every
 /// inference request handler routes through this; the scheduler's
 /// inference thread is the single mlx-call site.
-
 /// The boot's parsed `--kv-quant`, published by `serve()` before `Scheduler.init` so a
 /// load-time bill sees it (the scheduler does not exist yet during the load; asking it billed
 /// the SSD-first session at bf16, ~8.6 GB of idle allowance lost at 786k).
-
 /// The process-wide kv-quant config at any point: the scheduler's once it exists, the boot's
 /// published value during the load, dense when no flag was given.
 fn configuredKvQuant() kv_quant_mod.KVQuantConfig {
@@ -323,7 +321,6 @@ pub var global_registry: ?*ModelRegistry = null;
 // evicting LRU entries by size. 0 disables.
 
 /// `--no-prefix-cache-ram` keeps the disk tier eligible without idle RAM retention.
-
 pub const PREFIX_CACHE_MEM_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Wave 1.B — hot prefix cache memory budget. The cache evicts LRU entries on
@@ -333,9 +330,7 @@ pub const PREFIX_CACHE_MEM_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
 /// `--prefix-cache-mem <N>{GB,MB}`. 0 disables the byte budget (count cap
 /// from `--prefix-cache-entries` still applies). On qwen4_exp's RAM-first arm an
 /// unset budget grows to one session at the working context (`defaultPrefixCacheAsk`).
-
 /// Set by `--prefix-cache-mem`: an operator's number is used as given, even when it equals the default.
-
 /// SSD tier for the hot prefix cache (`--prefix-cache-disk`). Committed KV
 /// prefixes persist as chunked safetensors under
 /// `~/.mlx-serve/kv-cache/<model-fingerprint>` and are restored across RAM
@@ -346,7 +341,6 @@ pub const PREFIX_CACHE_MEM_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
 /// DEFAULT OFF (`0`): the tier can hold gigabytes of KV on disk, so it's opt-in
 /// — pass `--prefix-cache-disk <n>{KB,MB,GB}` to enable (10 GB is a sensible
 /// value). The Swift app exposes this as a Settings toggle, default off.
-
 /// `--shutdown-persist-secs`: on SIGTERM, finish the SSD slices the idle flush has not landed,
 /// for at most this long after the signal. 0 turns it off.
 pub var shutdown_persist_secs: u32 = 45;
@@ -373,11 +367,9 @@ pub var shutdown_persist_secs: u32 = 45;
 /// The always-on end-of-prompt snapshot preserves append-growth multi-turn
 /// reuse for MoE regardless. Raise this (e.g. 512/1024) to also coarsen the
 /// non-MoE path; set 0 to disable (hybrid models then bypass the hot cache).
-
 /// Phase 1: cap on the number of checkpoints retained per request. Snapshots
 /// past this drop the oldest (front of list) to keep memory bounded on very
 /// long prompts. 0 = unlimited (rely on the prefix-cache byte budget alone).
-
 /// Iteration 2 (perf-plan Phase 4 #3): LRU capacity of the per-LoadedModel
 /// chat-template tokenize cache. 0 disables (every request re-renders +
 /// re-tokenizes, restoring pre-Iteration-2 behavior). Default 4 is small
@@ -491,9 +483,21 @@ pub fn serve(
             .stop = &idle_evict_stop,
         }});
         log.info("[registry] idle eviction ON — unloading models idle for {d}s\n", .{secs});
+    } else {
+        log.info("[registry] idle eviction OFF: a model leaves the resident set only when the {d}-model cap or the memory limit needs its room (--idle-evict-secs turns it on)\n", .{scheduler.registry.max_resident_models});
     }
     defer if (idle_evict_thread) |t| t.join();
     defer idle_evict_stop.store(true, .monotonic);
+
+    // Memory heartbeat. Same lifetime shape as the sampler.
+    var heartbeat_thread: ?std.Thread = null;
+    var heartbeat_stop = std.atomic.Value(bool).init(false);
+    heartbeat_thread = try std.Thread.spawn(.{}, memHeartbeatLoop, .{MemHeartbeatCtx{
+        .scheduler = scheduler,
+        .stop = &heartbeat_stop,
+    }});
+    defer if (heartbeat_thread) |t| t.join();
+    defer heartbeat_stop.store(true, .monotonic);
 
     global_registry = scheduler.registry;
     defer global_registry = null;
@@ -905,6 +909,49 @@ fn idleEvictLoop(ctx: IdleEvictCtx) void {
     }
 }
 
+/// The memory heartbeat's period. A node whose memory is tight but whose nothing happens logs nothing
+/// between events for hours; ten minutes is the resolution at which "the Mac sat at 5 GB free with its models
+/// resident, and the runtime saw no reason to evict" leaves a trace.
+const mem_heartbeat_ms: i64 = 10 * 60 * 1000;
+
+/// The heartbeat's period in loop wake-ups (the loop wakes every `wake_ms` for its stop flag).
+pub fn memHeartbeatTicks(wake_ms: i64) u64 {
+    return @max(1, @as(u64, @intCast(@divTrunc(mem_heartbeat_ms, @max(1, wake_ms)))));
+}
+
+const MemHeartbeatCtx = struct {
+    scheduler: *Scheduler,
+    stop: *std.atomic.Value(bool),
+};
+
+/// One `[mem] heartbeat` line while anything is resident: the resident set as the registry states it
+/// after loads and unloads, then what the machine has left.
+fn logMemoryHeartbeat(sch: *Scheduler) void {
+    const state = sch.registry.memoryState();
+    if (state.models == 0) return;
+    var buf: [192]u8 = undefined;
+    log.info("[mem] heartbeat: {s}; available {d:.1} GB, pressure {s}, footprint {d:.1} GB\n", .{
+        state.text(&buf),
+        @as(f64, @floatFromInt(metrics.getAvailableMemBytes())) / 1_073_741_824.0,
+        metrics.pressureName(metrics.memoryPressureLevel()),
+        @as(f64, @floatFromInt(metrics.getAppMemFootprintMb())) / 1024.0,
+    });
+}
+
+fn memHeartbeatLoop(ctx: MemHeartbeatCtx) void {
+    const ticks = memHeartbeatTicks(500);
+    logMemoryHeartbeat(ctx.scheduler);
+    var tick: u64 = 0;
+    while (!ctx.stop.load(.monotonic)) {
+        crt.sleepMs(500);
+        tick += 1;
+        if (tick < ticks) continue;
+        tick = 0;
+        if (ctx.stop.load(.monotonic)) return;
+        logMemoryHeartbeat(ctx.scheduler);
+    }
+}
+
 fn gaugeSamplerLoop(ctx: GaugeSamplerCtx) void {
     // Wake every 500 ms to check the stop flag; sample system state once per
     // 2-second interval. The 2 s cadence is what makes generation_tokens_live a
@@ -1024,4 +1071,10 @@ test "idleEvictTickMs: sweeps well inside the window without spinning" {
     try testing.expectEqual(@as(i64, 1000), idleEvictTickMs(2000));
     try testing.expectEqual(@as(i64, 30_000), idleEvictTickMs(28_800_000));
     try testing.expect(idleEvictTickMs(0) >= 1000);
+}
+
+test "memHeartbeatTicks: ten minutes at the loop's wake-up, never zero" {
+    try testing.expectEqual(@as(u64, 1200), memHeartbeatTicks(500));
+    try testing.expectEqual(@as(u64, 1), memHeartbeatTicks(mem_heartbeat_ms * 2));
+    try testing.expectEqual(@as(u64, 600_000), memHeartbeatTicks(1));
 }

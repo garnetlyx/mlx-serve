@@ -1043,6 +1043,64 @@ pub const ModelRegistry = struct {
         } else {
             self.current_resident_bytes = 0;
         }
+        self.logMemoryLocked("unload");
+    }
+
+    /// The resident set and its limit, as the `[mem]` lines state them.
+    pub const MemoryState = struct {
+        /// `.ready` and `.evicting` entries.
+        models: u32,
+        /// Summed `bytes_resident` across them.
+        resident: u64,
+        /// What loads in flight have reserved.
+        reserved: u64,
+        /// The byte cap, `max_resident_mem`; 0 = none.
+        limit: u64,
+
+        /// Room a further load has before anything is evicted. Null without a byte cap.
+        pub fn headroom(self: MemoryState) ?u64 {
+            if (self.limit == 0) return null;
+            return self.limit -| (self.resident +| self.reserved);
+        }
+
+        /// `{models} model(s) resident / {resident} GB, reserved {reserved} GB, headroom {H GB|unlimited}`,
+        /// the core of every `[mem]` line.
+        pub fn text(self: MemoryState, buf: []u8) []const u8 {
+            var room: [32]u8 = undefined;
+            const headroom_text = if (self.headroom()) |h|
+                std.fmt.bufPrint(&room, "{d:.1} GB", .{gb(h)}) catch "?"
+            else
+                "unlimited";
+            return std.fmt.bufPrint(buf, "{d} model{s} resident / {d:.1} GB, reserved {d:.1} GB, headroom {s}", .{
+                self.models,
+                if (self.models == 1) "" else "s",
+                gb(self.resident),
+                gb(self.reserved),
+                headroom_text,
+            }) catch buf[0..0];
+        }
+    };
+
+    /// Caller holds `mutex`.
+    pub fn memoryStateLocked(self: *const ModelRegistry) MemoryState {
+        return .{
+            .models = self.countLoadedLocked(),
+            .resident = self.current_resident_bytes,
+            .reserved = self.reserved_bytes,
+            .limit = self.max_resident_mem,
+        };
+    }
+
+    pub fn memoryState(self: *ModelRegistry) MemoryState {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.memoryStateLocked();
+    }
+
+    /// One `[mem]` line for the event `why` that moved the resident set. Caller holds `mutex`.
+    fn logMemoryLocked(self: *ModelRegistry, why: []const u8) void {
+        var buf: [192]u8 = undefined;
+        log.info("[mem] {s}: {s}\n", .{ why, self.memoryStateLocked().text(&buf) });
     }
 
     /// ds4 has process-wide model globals and exits on a second open. Evict an idle owner; refuse another load
@@ -1181,6 +1239,7 @@ pub const ModelRegistry = struct {
         // tick, undoing an explicit /v1/load-model the moment it finished.
         entry.last_used_ms.store(io_util.nowMsMonotonic(self.io), .release);
         self.current_resident_bytes += bytes_resident;
+        self.logMemoryLocked("load");
         // Headless default promotion: a server started without --model has no
         // default, so requests addressing the "mlx-serve" alias (the app's
         // chat/avatar surfaces, Claude Code) 503 with no_model even after the
@@ -1520,6 +1579,11 @@ pub const ModelRegistry = struct {
 // covered by integration tests once Phase D lands.
 
 const testing = std.testing;
+
+/// Bytes as the logs' "GB" (GiB, the figure the ready and limit lines already use).
+fn gb(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / 1_073_741_824.0;
+}
 
 fn makeReadyStub(reg: *ModelRegistry, id: []const u8, bytes: u64) !*LoadedModel {
     const stub = try reg.registerStub(id, id, bytes);
@@ -2180,6 +2244,45 @@ test "ModelRegistry: markReadyLocked sums resident bytes" {
     _ = try makeReadyStub(reg, "a", 100);
     _ = try makeReadyStub(reg, "b", 250);
     try testing.expectEqual(@as(u64, 350), reg.current_resident_bytes);
+}
+
+test "ModelRegistry: memoryState is the resident set, what it reserved and the room left under the cap" {
+    var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 3, 1000, null);
+    defer reg.deinit();
+    try testing.expectEqual(ModelRegistry.MemoryState{ .models = 0, .resident = 0, .reserved = 0, .limit = 1000 }, reg.memoryState());
+    _ = try makeReadyStub(reg, "a", 100);
+    _ = try makeReadyStub(reg, "b", 250);
+    var state = reg.memoryState();
+    try testing.expectEqual(@as(u32, 2), state.models);
+    try testing.expectEqual(@as(u64, 350), state.resident);
+    try testing.expectEqual(@as(?u64, 650), state.headroom());
+    reg.mutex.lockUncancelable(reg.io);
+    reg.accountEvictedLocked(250);
+    reg.mutex.unlock(reg.io);
+    state = reg.memoryState();
+    try testing.expectEqual(@as(u64, 100), state.resident);
+    try testing.expectEqual(@as(?u64, 900), state.headroom());
+}
+
+test "MemoryState: the room left is null without a byte cap and never below zero; the text names both" {
+    const none = ModelRegistry.MemoryState{ .models = 1, .resident = 3 << 30, .reserved = 1 << 29, .limit = 0 };
+    try testing.expectEqual(@as(?u64, null), none.headroom());
+    const at_limit = ModelRegistry.MemoryState{ .models = 2, .resident = 900, .reserved = 100, .limit = 1000 };
+    try testing.expectEqual(@as(?u64, 0), at_limit.headroom());
+    const past_limit = ModelRegistry.MemoryState{ .models = 1, .resident = 900, .reserved = 200, .limit = 1000 };
+    try testing.expectEqual(@as(?u64, 0), past_limit.headroom());
+    const under = ModelRegistry.MemoryState{ .models = 1, .resident = 700, .reserved = 200, .limit = 1000 };
+    try testing.expectEqual(@as(?u64, 100), under.headroom());
+    const capped = ModelRegistry.MemoryState{ .models = 2, .resident = 3 << 30, .reserved = 1 << 29, .limit = 10 << 30 };
+    var buf: [192]u8 = undefined;
+    try testing.expectEqualStrings(
+        "2 models resident / 3.0 GB, reserved 0.5 GB, headroom 6.5 GB",
+        capped.text(&buf),
+    );
+    try testing.expectEqualStrings(
+        "1 model resident / 3.0 GB, reserved 0.5 GB, headroom unlimited",
+        none.text(&buf),
+    );
 }
 
 test "ModelRegistry: peek does not refcount" {
