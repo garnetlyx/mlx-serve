@@ -64,7 +64,16 @@ if [ "$OS" = Windows ]; then
   tar -xzf "$TMP/src.tgz" -C "$TMP/src" --strip-components=1 --wildcards '*/include/*.h' '*/tools/mtmd/mtmd.h' '*/tools/mtmd/mtmd-helper.h'
   rm -rf "$DEST"
   mkdir -p "$DEST/bin" "$DEST_LIB" "$DEST_INC"
-  for f in "$TMP"/*.zip; do unzip -q -o "$f" -d "$DEST/bin"; done
+  # Git Bash on a Windows runner ships no unzip; fall back to PowerShell's
+  # Expand-Archive on the same files (paths in its own Windows form).
+  for f in "$TMP"/*.zip; do
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q -o "$f" -d "$DEST/bin"
+    else
+      powershell.exe -NoProfile -NonInteractive -Command \
+        "Expand-Archive -LiteralPath '$(cygpath -w "$f")' -DestinationPath '$(cygpath -w "$DEST/bin")' -Force"
+    fi
+  done
   cp "$TMP/src/include/"*.h "$TMP/src/ggml/include/"*.h "$TMP/src/tools/mtmd/"*.h "$DEST_INC/"
   exports() { # the names a DLL exports, one per line
     if command -v llvm-readobj >/dev/null; then llvm-readobj --coff-exports "$1" | sed -n 's/^  Name: //p'
