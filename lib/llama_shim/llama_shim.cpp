@@ -367,16 +367,25 @@ extern "C" int32_t mlx_llama_ctx_mtp_drafts(mlx_llama_ctx *c) {
 
 // llama.cpp's staging API (src/llama-ext.h at the pinned release): the prebuilt library ships the public headers
 // only, so its two declarations are repeated here, and its C++ return never leaves this translation unit.
+// The Windows DLLs export LLAMA_API symbols alone, so there the public API stands in: the model's size and
+// the state's, without the per-buffer split.
 struct mlx_llama_memory_breakdown_data { size_t model = 0; size_t context = 0; size_t compute = 0; };
 using mlx_llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, mlx_llama_memory_breakdown_data>;
+#ifndef _WIN32
 extern "C++" mlx_llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+#endif
 
 static void add_memory(const struct llama_context *ctx, mlx_llama_ctx_memory *out, bool with_model) {
     if (!ctx) return;
+#ifdef _WIN32
+    if (with_model) out->model += (size_t)llama_model_size(llama_get_model(ctx));
+    out->state += llama_state_get_size(const_cast<struct llama_context *>(ctx));
+#else
     for (const auto &entry : llama_get_memory_breakdown(ctx)) {
         if (with_model) out->model += entry.second.model;
         out->state += entry.second.context + entry.second.compute;
     }
+#endif
 }
 
 extern "C" void mlx_llama_ctx_measure(mlx_llama_ctx *c, mlx_llama_ctx_memory *out) {
