@@ -2282,6 +2282,7 @@ fn runHeadlessServe(
         .tok = stub.tok,
         .chat_config = stub.chat_config,
         .model_dir = dist_model,
+        .llama = server_mod.llama_settings,
         .ctx_size = ctx_size,
         .drafter_dir = drafter_dir,
         .no_initial_load = true,
